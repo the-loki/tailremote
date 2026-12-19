@@ -20,7 +20,7 @@ void tr_input_key_bitset_set(uint64_t bits[4], uint32_t keycode, bool down) {
     }
 }
 
-static uint32_t dom_code_to_evdev(const char *code) {
+uint32_t tr_input_dom_code_to_evdev(const char *code) {
     if (!code || !code[0]) {
         return 0;
     }
@@ -369,7 +369,12 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
         return;
     }
 
-    const uint32_t keycode = dom_code_to_evdev(dom_code);
+    if (in->is_x11) {
+        tr_input_x11_key(in->x11, dom_code, down, mods);
+        return;
+    }
+
+    const uint32_t keycode = tr_input_dom_code_to_evdev(dom_code);
     if (keycode == 0) {
         return;
     }

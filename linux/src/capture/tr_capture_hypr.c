@@ -3,6 +3,8 @@
 #endif
 
 #include "tr_capture_internal.h"
+#include "capture/tr_capture_x11.h"
+#include "util/tr_display_backend.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 
 #include <errno.h>
@@ -387,6 +389,17 @@ tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
     if (!cap) {
         return NULL;
     }
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        cap->x11 = tr_capture_x11_create(display_id, target_fps, on_frame, userdata);
+        if (!cap->x11) {
+            free(cap);
+            return NULL;
+        }
+        cap->is_x11 = true;
+        cap->wake_fd = -1;
+        cap->drm_fd = -1;
+        return cap;
+    }
     for (int i = 0; i < TR_BUF_SLOTS; i++) {
         cap->bufs[i].fd    = -1;
         cap->dmabufs[i].fd = -1;
@@ -425,6 +438,9 @@ int tr_capture_start(tr_capture_t *cap) {
     if (!cap || cap->started) {
         return -1;
     }
+    if (cap->is_x11) {
+        return tr_capture_x11_start(cap->x11);
+    }
     tr_capture_wake_dpms();
     atomic_store(&cap->stop_req, false);
     atomic_store(&cap->active, true);
@@ -438,7 +454,14 @@ int tr_capture_start(tr_capture_t *cap) {
 }
 
 void tr_capture_stop(tr_capture_t *cap) {
-    if (!cap || !cap->started) {
+    if (!cap) {
+        return;
+    }
+    if (cap->is_x11) {
+        tr_capture_x11_stop(cap->x11);
+        return;
+    }
+    if (!cap->started) {
         return;
     }
     atomic_store(&cap->stop_req, true);
@@ -453,6 +476,10 @@ void tr_capture_set_show_cursor(tr_capture_t *cap, bool show) {
     if (!cap) {
         return;
     }
+    if (cap->is_x11) {
+        tr_capture_x11_set_show_cursor(cap->x11, show);
+        return;
+    }
     bool changed = (atomic_exchange(&cap->show_cursor, show) != show);
     tr_capture_sync_cursor_hide(cap);
     if (changed) {
@@ -465,6 +492,10 @@ void tr_capture_disable_dmabuf(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
+    if (cap->is_x11) {
+        tr_capture_x11_disable_dmabuf(cap->x11);
+        return;
+    }
     if (!atomic_exchange(&cap->dmabuf_disabled, true)) {
         atomic_store(&cap->cursor_dirty, true);
         wake_capture_thread(cap);
@@ -475,12 +506,21 @@ void tr_capture_request_settle(tr_capture_t *cap) {
     if (!cap) {
         return;
     }
+    if (cap->is_x11) {
+        tr_capture_x11_request_settle(cap->x11);
+        return;
+    }
     atomic_store(&cap->settle_req, true);
     wake_capture_thread(cap);
 }
 
 void tr_capture_destroy(tr_capture_t *cap) {
     if (!cap) {
+        return;
+    }
+    if (cap->is_x11) {
+        tr_capture_x11_destroy(cap->x11);
+        free(cap);
         return;
     }
     tr_capture_stop(cap);

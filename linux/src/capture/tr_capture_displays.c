@@ -3,7 +3,9 @@
 #endif
 
 #include "tr_capture_internal.h"
+#include "capture/tr_capture_x11.h"
 #include "tr_json.h"
+#include "util/tr_display_backend.h"
 #include "util/tr_hypr.h"
 
 #include <math.h>
@@ -21,6 +23,9 @@ static int run_hyprctl(const char *const argv[], char **out_buf, size_t *out_len
 }
 
 int tr_capture_list_displays(tr_display_t *out, int max_out) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_capture_x11_list_displays(out, max_out);
+    }
     if (!out || max_out <= 0) {
         return -1;
     }
@@ -87,6 +92,10 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
 
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap, bool *out_created) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_capture_x11_ensure_headless(width, height, fps, scale,
+                                              out_name, out_cap, out_created);
+    }
     if (out_created) *out_created = false;
     if (width <= 0)  width = 1920;
     if (height <= 0) height = 1080;
@@ -168,6 +177,9 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
 }
 
 int tr_capture_remove_headless(const char *name) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_capture_x11_remove_headless(name);
+    }
     const char *target = (name && name[0]) ? name : "TAILREMOTE";
     const char *argv[] = {"hyprctl", "output", "remove", target, NULL};
     return run_hyprctl(argv, NULL, NULL);
@@ -199,6 +211,10 @@ static bool json_has_dpms_off(const char *json, size_t json_len) {
 }
 
 void tr_capture_wake_dpms(void) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        tr_capture_x11_wake_dpms();
+        return;
+    }
     const char *argv_mon[] = {"hyprctl", "-j", "monitors", NULL};
     char *json = NULL;
     size_t json_len = 0;

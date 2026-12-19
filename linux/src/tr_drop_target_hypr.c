@@ -1,4 +1,5 @@
 #include "tr_drop_target_internal.h"
+#include "util/tr_display_backend.h"
 #include "util/tr_hypr.h"
 
 enum {
@@ -10,164 +11,11 @@ static tr_jv_t *run_hyprctl_json(const char *subcmd) {
     return tr_hypr_ctl_json(subcmd, TR_HYPR_TIMEOUT_MS, TR_HYPR_MAX_JSON);
 }
 
-/* ---------- Monitor & Client Parsing ---------- */
-static bool eq_case_insensitive(const char *a, const char *b) {
-    while (*a && *b) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
-static const char *file_manager_display_name(const char *cls) {
-    if (!cls || !cls[0]) return NULL;
-    static const struct {
-        const char *cls;
-        const char *label;
-    } k_fms[] = {
-        { "folio",              "Folio" },
-        { "org.gnome.Nautilus", "Files" },
-        { "nautilus",           "Files" },
-        { "dolphin",            "Dolphin" },
-        { "org.kde.dolphin",    "Dolphin" },
-        { "thunar",             "Thunar" },
-        { "pcmanfm",            "PCManFM" },
-        { "pcmanfm-qt",         "PCManFM" },
-        { "nemo",               "Nemo" },
-    };
-    for (size_t i = 0; i < sizeof(k_fms) / sizeof(k_fms[0]); ++i) {
-        if (eq_case_insensitive(cls, k_fms[i].cls)) {
-            return k_fms[i].label;
-        }
-    }
-    return NULL;
-}
-
-static bool is_terminal_app(const char *cls) {
-    if (!cls || !cls[0]) return false;
-    static const char *const k_terms[] = {
-        "foot",
-        "footclient",
-        "ghostty",
-        "com.mitchellh.ghostty",
-        "alacritty",
-        "kitty",
-        "wezterm",
-        "org.wezfurlong.wezterm",
-    };
-    for (size_t i = 0; i < sizeof(k_terms) / sizeof(k_terms[0]); ++i) {
-        if (eq_case_insensitive(cls, k_terms[i])) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool validate_dir_under_home(const char *raw_path, const char *home_real,
-                                    char *resolved_out, size_t cap) {
-    if (!raw_path || !raw_path[0] || !home_real || !home_real[0]) {
-        return false;
-    }
-    char real_buf[PATH_MAX];
-    if (!realpath(raw_path, real_buf)) {
-        return false;
-    }
-    struct stat st;
-    if (stat(real_buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    const size_t hlen = strlen(home_real);
-    if (strncmp(real_buf, home_real, hlen) != 0) {
-        return false;
-    }
-    if (real_buf[hlen] != '\0' && real_buf[hlen] != '/') {
-        return false;
-    }
-    if (strlen(real_buf) >= cap) {
-        return false;
-    }
-    snprintf(resolved_out, cap, "%s", real_buf);
-    return true;
-}
-
-static bool read_proc_cwd(int pid, const char *home_real, char *out, size_t cap) {
-    if (pid <= 0) return false;
-    char link_path[64];
-    char target[PATH_MAX];
-    snprintf(link_path, sizeof(link_path), "/proc/%d/cwd", pid);
-    ssize_t n = readlink(link_path, target, sizeof(target) - 1);
-    if (n <= 0) {
-        return false;
-    }
-    target[n] = '\0';
-    return validate_dir_under_home(target, home_real, out, cap);
-}
-
-static bool find_child_shell_cwd(int pid, int depth, const char *home_real,
-                                 char *out, size_t cap) {
-    if (pid <= 0 || depth > 2) {
-        return false;
-    }
-
-    char task_dir_path[64];
-    snprintf(task_dir_path, sizeof(task_dir_path), "/proc/%d/task", pid);
-    DIR *dir = opendir(task_dir_path);
-    if (!dir) {
-        return false;
-    }
-
-    bool found = false;
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
-            continue;
-        }
-        char children_path[128];
-        snprintf(children_path, sizeof(children_path), "/proc/%d/task/%.32s/children",
-                 pid, ent->d_name);
-        FILE *f = fopen(children_path, "r");
-        if (!f) continue;
-
-        int child_pid = 0;
-        while (fscanf(f, "%d", &child_pid) == 1) {
-            if (child_pid <= 0 || child_pid == pid) continue;
-            /* Prefer deeper child (e.g. shell -> foreground child) if valid */
-            if (depth < 2 && find_child_shell_cwd(child_pid, depth + 1, home_real, out, cap)) {
-                found = true;
-                break;
-            }
-            if (read_proc_cwd(child_pid, home_real, out, cap)) {
-                found = true;
-                break;
-            }
-        }
-        fclose(f);
-        if (found) break;
-    }
-
-    closedir(dir);
-    return found;
-}
-
-static void extract_folder_label(const char *path, const char *home_real,
-                                 char *label_out, size_t cap) {
-    if (home_real && strcmp(path, home_real) == 0) {
-        snprintf(label_out, cap, "%s", "Home");
-        return;
-    }
-    const char *slash = strrchr(path, '/');
-    if (slash && slash[1] != '\0') {
-        snprintf(label_out, cap, "%s", slash + 1);
-    } else {
-        snprintf(label_out, cap, "%s", path);
-    }
-}
-
 int tr_drop_target_probe(double norm_x, double norm_y, const char *display_id,
                          tr_drop_target_t *out) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_drop_target_x11_probe(norm_x, norm_y, display_id, out);
+    }
     if (!out) {
         return -1;
     }
@@ -217,7 +65,7 @@ int tr_drop_target_probe(double norm_x, double norm_y, const char *display_id,
     const char *app_name = hit.cls[0] ? hit.cls : hit.title;
     snprintf(out->app_name, sizeof(out->app_name), "%s", app_name);
 
-    const char *fm_label = file_manager_display_name(hit.cls);
+    const char *fm_label = tr_drop_target_fm_display_name(hit.cls);
     if (fm_label) {
         out->kind = TR_DROP_KIND_APP;
         snprintf(out->label, sizeof(out->label), "%s", fm_label);
@@ -238,17 +86,17 @@ int tr_drop_target_probe(double norm_x, double norm_y, const char *display_id,
         return 0;
     }
 
-    if (!ambiguous && is_terminal_app(hit.cls) && hit.pid > 0) {
+    if (!ambiguous && tr_drop_target_is_terminal_app(hit.cls) && hit.pid > 0) {
         const char *home_env = getenv("HOME");
         char home_real[PATH_MAX];
         if (home_env && realpath(home_env, home_real) != NULL) {
             char dir_path[sizeof(out->path)];
-            bool resolved = find_child_shell_cwd(hit.pid, 0, home_real, dir_path, sizeof(dir_path)) ||
-                            read_proc_cwd(hit.pid, home_real, dir_path, sizeof(dir_path));
+            bool resolved = tr_drop_target_find_child_shell_cwd(hit.pid, 0, home_real, dir_path, sizeof(dir_path)) ||
+                            tr_drop_target_read_proc_cwd(hit.pid, home_real, dir_path, sizeof(dir_path));
             if (resolved) {
                 out->kind = TR_DROP_KIND_FOLDER;
                 snprintf(out->path, sizeof(out->path), "%s", dir_path);
-                extract_folder_label(dir_path, home_real, out->label, sizeof(out->label));
+                tr_drop_target_extract_folder_label(dir_path, home_real, out->label, sizeof(out->label));
                 return 0;
             }
         }
@@ -264,6 +112,10 @@ int tr_drop_target_resolve_tracked_window(const char *window_id,
                                           int orig_w, int orig_h,
                                           double *out_nx, double *out_ny,
                                           char *out_display, size_t out_display_cap) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_drop_target_x11_resolve_tracked_window(window_id, rel_x, rel_y, orig_w, orig_h,
+                                                         out_nx, out_ny, out_display, out_display_cap);
+    }
     if (!window_id || !window_id[0] || !out_nx || !out_ny ||
         orig_w <= 0 || orig_h <= 0 ||
         rel_x < 0 || rel_x >= orig_w || rel_y < 0 || rel_y >= orig_h) {

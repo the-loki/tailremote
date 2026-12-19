@@ -1,5 +1,18 @@
 #pragma once
 
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Map a browser KeyboardEvent.code string to a Linux evdev keycode (0 if unknown). */
+uint32_t tr_input_dom_code_to_evdev(const char *code);
+
+#ifdef __cplusplus
+}
+#endif
+
 /*
  * US/evdev XKB keymap (xkb_keycode = evdev_keycode + 8),
  * uploaded via memfd_create on virtual keyboard creation.

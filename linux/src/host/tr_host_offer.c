@@ -1,5 +1,6 @@
 #include "tr_host_internal.h"
 #include "util/tr_curl.h"
+#include "util/tr_display_backend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,7 +385,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         if (new_cap) tr_capture_destroy(new_cap);
         pthread_mutex_lock(&host->mu);
         snprintf(host->last_session_error, sizeof(host->last_session_error),
-                 "Wayland capture failed to start");
+                 "%s capture failed to start",
+                 tr_display_backend_get() == TR_BACKEND_X11 ? "X11" : "Wayland");
         pthread_mutex_unlock(&host->mu);
         tr_host_teardown_session_resources(s);
         release_pending_offer(host, offer_id);

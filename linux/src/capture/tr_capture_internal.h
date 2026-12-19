@@ -11,6 +11,7 @@
 
 struct gbm_device;
 struct gbm_bo;
+struct tr_capture_x11;
 
 typedef struct gbm_device *(*pfn_gbm_create_device)(int fd);
 typedef void (*pfn_gbm_device_destroy)(struct gbm_device *gbm);
@@ -83,6 +84,9 @@ struct tr_capture {
     atomic_bool  cursor_dirty;
     atomic_bool  dmabuf_disabled;
     int          wake_fd;
+
+    bool                   is_x11;
+    struct tr_capture_x11 *x11;
 
     /* Wayland objects (capture thread only) */
     struct wl_display                  *dpy;

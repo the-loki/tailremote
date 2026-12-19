@@ -1,5 +1,7 @@
+#include "tr_clipboard_x11.h"
 #include "tr_input.h"
 #include "tr_proc.h"
+#include "util/tr_display_backend.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -119,6 +121,9 @@ static bool mime_list_contains(const char *list, const char *target) {
 }
 
 int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_clipboard_x11_read(mime_out, mime_cap, data_out, len_out);
+    }
     if (!data_out || !len_out) {
         return -1;
     }
@@ -194,6 +199,9 @@ int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_
 }
 
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_clipboard_x11_write(mime, data, len);
+    }
     if (!data && len > 0) {
         return -1;
     }

@@ -99,6 +99,8 @@ set(TR_LINUX_SOURCES
   src/util/tr_proc_spawn.c
   src/util/tr_curl.c
   src/util/tr_hypr.c
+  src/util/tr_display_backend.c
+  src/util/tr_x11_abi.c
   src/tr_settings.c
   src/tr_tailscale.c
   src/transfer/tr_transfer.c
@@ -116,6 +118,7 @@ set(TR_LINUX_SOURCES
   src/capture/tr_capture_hypr.c
   src/capture/tr_capture_displays.c
   src/capture/tr_capture_wayland.c
+  src/capture/tr_capture_x11.c
   src/encoder/tr_encoder_nvenc.c
   src/encoder/tr_encoder_nvenc_probe.c
   src/encoder/tr_encoder_vaapi.c
@@ -128,10 +131,14 @@ set(TR_LINUX_SOURCES
   src/tr_input_keyboard.c
   src/input/tr_input_xkb.c
   src/input/tr_input_hypr.c
+  src/input/tr_input_x11.c
   src/tr_clipboard_wayland.c
+  src/tr_clipboard_x11.c
   src/tr_wayland_dnd.c
   src/tr_wayland_dnd_protocol.c
   src/tr_drop_target_hypr.c
+  src/tr_drop_target_common.c
+  src/tr_drop_target_x11.c
   src/tr_drop_target_geometry.c
   src/tr_audio_pipewire.c
   src/tr_omarchy.c
@@ -146,6 +153,7 @@ set(TR_LINUX_SOURCES
   src/panel/tr_panel_peer_actions.c
   src/panel/tr_panel_events.c
   src/panel/tr_panel_wayland.c
+  src/panel/tr_panel_x11.c
   "${TR_SHARED_DIR}/MiniQr.c"
   src/main.c
   ${TR_WL_GENERATED_SRCS}
@@ -246,6 +254,9 @@ if(BUILD_TESTING)
   add_executable(test_vdisp_lifecycle
     tests/test_vdisp_lifecycle.c
     src/capture/tr_capture_displays.c
+    src/capture/tr_capture_x11.c
+    src/util/tr_display_backend.c
+    src/util/tr_x11_abi.c
     src/util/tr_hypr.c
     src/tr_json.c
     src/tr_proc.c
@@ -260,8 +271,11 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_vdisp_lifecycle PRIVATE pthread m)
+  target_link_libraries(test_vdisp_lifecycle PRIVATE dl pthread m)
   add_test(NAME test_vdisp_lifecycle COMMAND test_vdisp_lifecycle)
+  set_tests_properties(test_vdisp_lifecycle PROPERTIES
+    ENVIRONMENT "TAILREMOTE_BACKEND=wayland"
+  )
 
   add_executable(test_update_check
     tests/test_update_check.c
@@ -434,6 +448,172 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_transfer_sanitize PRIVATE tailhttp pthread)
   add_test(NAME test_transfer_sanitize COMMAND test_transfer_sanitize)
+
+  add_executable(test_display_backend
+    tests/test_display_backend.c
+    src/util/tr_display_backend.c
+  )
+  target_include_directories(test_display_backend PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_display_backend PRIVATE _GNU_SOURCE)
+  target_compile_options(test_display_backend PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME test_display_backend COMMAND test_display_backend)
+
+  add_executable(test_x11_capture
+    tests/test_x11_capture.c
+    src/util/tr_x11_abi.c
+    src/capture/tr_capture_x11.c
+  )
+  target_include_directories(test_x11_capture PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_x11_capture PRIVATE _GNU_SOURCE)
+  target_compile_options(test_x11_capture PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_x11_capture PRIVATE dl pthread m)
+  add_test(NAME test_x11_capture COMMAND test_x11_capture)
+
+  add_executable(test_x11_input
+    tests/test_x11_input.c
+    src/input/tr_input_x11.c
+    src/tr_input_keyboard.c
+    src/tr_input_wayland.c
+    src/capture/tr_capture_x11.c
+    src/input/tr_input_xkb.c
+    src/input/tr_input_hypr.c
+    src/util/tr_x11_abi.c
+    src/util/tr_display_backend.c
+    src/util/tr_hypr.c
+    src/tr_proc.c
+    src/tr_json.c
+    "${CMAKE_CURRENT_BINARY_DIR}/idle-inhibit-unstable-v1-protocol.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard-unstable-v1-protocol.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/wlr-virtual-pointer-unstable-v1-protocol.c"
+    "${CMAKE_CURRENT_BINARY_DIR}/idle-inhibit-unstable-v1-client-protocol.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/virtual-keyboard-unstable-v1-client-protocol.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+  )
+  target_include_directories(test_x11_input PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+  target_compile_definitions(test_x11_input PRIVATE _GNU_SOURCE)
+  target_compile_options(test_x11_input PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_x11_input PRIVATE PkgConfig::WAYLAND_CLIENT dl pthread m)
+  add_test(NAME test_x11_input COMMAND test_x11_input)
+
+  add_executable(test_x11_clipboard
+    tests/test_x11_clipboard.c
+    src/tr_clipboard_x11.c
+    src/tr_clipboard_wayland.c
+    src/tr_omarchy.c
+    src/tr_proc.c
+    src/util/tr_proc_spawn.c
+    src/util/tr_display_backend.c
+  )
+  target_include_directories(test_x11_clipboard PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_x11_clipboard PRIVATE _GNU_SOURCE)
+  target_compile_options(test_x11_clipboard PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_x11_clipboard PRIVATE dl pthread)
+  add_test(NAME test_x11_clipboard COMMAND test_x11_clipboard)
+
+  add_executable(test_x11_drop_target
+    tests/test_x11_drop_target.c
+    src/tr_drop_target_x11.c
+    src/tr_drop_target_common.c
+    src/tr_drop_target_hypr.c
+    src/tr_drop_target_geometry.c
+    src/util/tr_display_backend.c
+    src/util/tr_x11_abi.c
+    src/util/tr_hypr.c
+    src/tr_proc.c
+    src/util/tr_proc_spawn.c
+    src/tr_json.c
+  )
+  target_include_directories(test_x11_drop_target PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  )
+  target_compile_definitions(test_x11_drop_target PRIVATE _GNU_SOURCE)
+  target_compile_options(test_x11_drop_target PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_x11_drop_target PRIVATE dl m)
+  add_test(NAME test_x11_drop_target COMMAND test_x11_drop_target)
+
+  add_executable(test_x11_panel
+    tests/test_x11_panel.c
+    src/panel/tr_panel_x11.c
+    src/panel/tr_panel_runtime.c
+    src/panel/tr_panel_state.c
+    src/panel/tr_panel_peers.c
+    src/panel/tr_panel_layout.c
+    src/panel/tr_panel_draw.c
+    src/panel/tr_panel_render.c
+    src/panel/tr_panel_actions.c
+    src/panel/tr_panel_browser.c
+    src/panel/tr_panel_peer_actions.c
+    "${TR_SHARED_DIR}/MiniQr.c"
+    src/tr_omarchy.c
+    src/tr_settings.c
+    src/tr_tailscale.c
+    ${TR_WOL_SOURCES}
+    src/host/tr_update.c
+    src/util/tr_curl.c
+    src/util/tr_hypr.c
+    src/util/tr_display_backend.c
+    src/util/tr_x11_abi.c
+    src/util/tr_proc_spawn.c
+    src/tr_proc.c
+    src/tr_json.c
+    src/capture/tr_capture_displays.c
+    src/capture/tr_capture_x11.c
+  )
+  target_include_directories(test_x11_panel PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_x11_panel PRIVATE _GNU_SOURCE)
+  target_compile_options(test_x11_panel PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_x11_panel PRIVATE dl pthread m)
+  add_test(NAME test_x11_panel COMMAND test_x11_panel)
+
+  add_executable(test_host_transfer_x11
+    tests/test_host_transfer_x11.c
+    src/host/tr_host_transfer.c
+    src/tr_json.c
+  )
+  target_include_directories(test_host_transfer_x11 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_host_transfer_x11 PRIVATE _GNU_SOURCE)
+  target_compile_options(test_host_transfer_x11 PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_host_transfer_x11 PRIVATE m)
+  add_test(NAME test_host_transfer_x11 COMMAND test_host_transfer_x11)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

@@ -1,5 +1,6 @@
 #include "tr_panel_peer_actions.h"
 #include "host/tr_update.h"
+#include "util/tr_display_backend.h"
 #include "util/tr_hypr.h"
 enum {
     TR_CLIP_OP_NONE = 0,
@@ -177,9 +178,13 @@ void tr_panel_cleanup_pending_clips(tr_wl_panel_t *p) {
 }
 
 static void action_ai_fix(tr_wl_panel_t *p) {
+    bool is_x11 = (tr_display_backend_get() == TR_BACKEND_X11);
     const char *platform_label = p->theme.detected ? "Linux/Omarchy"
+                               : is_x11            ? (tr_display_is_xfce() ? "Linux/XFCE4" : "Linux/X11")
                                : tr_hypr_detect()  ? "Linux/Hyprland"
                                                    : "Linux/Wayland";
+    const char *capture_label = is_x11 ? (tr_display_is_xfce() ? "X11/XFCE4 screen capture" : "X11 screen capture")
+                                       : "Hyprland screen capture";
     const char *ts_status = p->state.network_error[0] ? p->state.network_error
                           : p->state.url[0]           ? p->state.url
                                                       : "not connected";
@@ -188,13 +193,14 @@ static void action_ai_fix(tr_wl_panel_t *p) {
              "Help me troubleshoot TailRemote on %s (host: %s). "
              "Status: Tailscale=%s; tailremote host=%s%s%s. "
              "Please help get Tailscale (tailscale up / serve), hardware video encoding "
-             "(NVENC / VA-API), and Hyprland screen capture working cleanly.",
+             "(NVENC / VA-API), and %s working cleanly.",
              platform_label,
              p->state.hostname[0] ? p->state.hostname : "linux-host",
              ts_status,
              p->state.host_running ? "reachable" : "not reachable",
              p->state.direct_error[0] ? "; directError=" : "",
-             p->state.direct_error[0] ? p->state.direct_error : "");
+             p->state.direct_error[0] ? p->state.direct_error : "",
+             capture_label);
 
     char cli[32] = { 0 };
     pid_t copy_pid = -1;

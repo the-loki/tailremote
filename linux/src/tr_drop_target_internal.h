@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tr_drop_target_x11.h"
 #include "tr_input.h"
 #include "tr_json.h"
 
@@ -61,3 +62,9 @@ bool tr_hypr_find_client_by_address(const tr_jv_t *clients_arr, const char *addr
 bool tr_hypr_has_ambiguous_occluder(const tr_jv_t *clients_arr, const hypr_monitor_t *mon, const hypr_visible_ws_t *vis, const hypr_client_t *target, double px, double py);
 bool tr_hypr_find_monitor_containing_point(const tr_jv_t *monitors_arr, int px, int py, hypr_monitor_t *out);
 bool tr_hypr_hit_test_clients(const tr_jv_t *clients_arr, const hypr_monitor_t *mon, const hypr_visible_ws_t *vis, double px, double py, hypr_client_t *out);
+
+const char *tr_drop_target_fm_display_name(const char *cls);
+bool tr_drop_target_is_terminal_app(const char *cls);
+bool tr_drop_target_read_proc_cwd(int pid, const char *home_real, char *out, size_t cap);
+bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_real, char *out, size_t cap);
+void tr_drop_target_extract_folder_label(const char *path, const char *home_real, char *label_out, size_t cap);

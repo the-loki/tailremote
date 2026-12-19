@@ -168,20 +168,26 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                 return;
             }
 
+            bool can_paste = true;
+            double paste_nx = nx;
+            double paste_ny = ny;
+            char resolved_disp[64] = {0};
+            const char *paste_disp = disp[0] ? disp : NULL;
+
             if (has_window_track) {
                 (void)interacted;
                 double resolved_nx = 0.0;
                 double resolved_ny = 0.0;
-                char resolved_disp[64] = {0};
                 bool resolved = (tr_drop_target_resolve_tracked_window(
                                      window_id, rel_x, rel_y, win_w, win_h,
                                      &resolved_nx, &resolved_ny,
                                      resolved_disp, sizeof(resolved_disp)) == 0);
                 if (resolved) {
+                    paste_nx = resolved_nx;
+                    paste_ny = resolved_ny;
+                    paste_disp = resolved_disp[0] ? resolved_disp : (disp[0] ? disp : NULL);
                     tr_wl_dnd_result_t dnd_rc = tr_wayland_dnd_drop(
-                        resolved_nx, resolved_ny,
-                        resolved_disp[0] ? resolved_disp : (disp[0] ? disp : NULL),
-                        uris, uri_len);
+                        paste_nx, paste_ny, paste_disp, uris, uri_len);
                     if (dnd_rc == TR_WL_DND_OK || dnd_rc == TR_WL_DND_PENDING) {
                         free(uris);
                         free(paths);
@@ -190,22 +196,13 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                         tailhttp_send_json(conn, 200, ok_json, strlen(ok_json), NULL);
                         return;
                     }
+                } else {
+                    can_paste = false;
                 }
-                int clip_rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, uri_len);
-                free(uris);
-                free(paths);
-                tr_json_free(body);
-                if (clip_rc != 0) {
-                    tailhttp_send_error(conn, 400, "Clipboard write failed.", NULL, false);
-                    return;
-                }
-                const char *fb_json = "{\"pasted\":false}";
-                tailhttp_send_json(conn, 200, fb_json, strlen(fb_json), NULL);
-                return;
             } else {
                 tr_drop_target_t probed;
                 memset(&probed, 0, sizeof(probed));
-                bool have_probe = (tr_drop_target_probe(nx, ny, disp[0] ? disp : NULL, &probed) == 0);
+                bool have_probe = (tr_drop_target_probe(nx, ny, paste_disp, &probed) == 0);
                 if (have_probe && probed.kind == TR_DROP_KIND_DEFAULT) {
                     int moved = tr_transfer_move_staged_to_downloads(host->transfer, paths, valid);
                     free(uris);
@@ -221,7 +218,7 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                 }
 
                 tr_wl_dnd_result_t dnd_rc = tr_wayland_dnd_drop(
-                    nx, ny, disp[0] ? disp : NULL, uris, uri_len);
+                    paste_nx, paste_ny, paste_disp, uris, uri_len);
                 if (dnd_rc == TR_WL_DND_OK || dnd_rc == TR_WL_DND_PENDING) {
                     free(uris);
                     free(paths);
@@ -241,9 +238,9 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                 return;
             }
             bool pasted = false;
-            if (host->input) {
-                tr_input_set_output(host->input, disp[0] ? disp : NULL);
-                tr_input_mouse_move(host->input, nx, ny);
+            if (can_paste && host->input) {
+                tr_input_set_output(host->input, paste_disp);
+                tr_input_mouse_move(host->input, paste_nx, paste_ny);
                 tr_input_key(host->input, "ControlLeft", true, TR_MOD_CTRL);
                 tr_input_key(host->input, "KeyV", true, TR_MOD_CTRL);
                 tr_input_key(host->input, "KeyV", false, TR_MOD_CTRL);

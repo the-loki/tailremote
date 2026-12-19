@@ -1,4 +1,6 @@
 #include "tr_panel_internal.h"
+#include "tr_panel_x11.h"
+#include "util/tr_display_backend.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <errno.h>
@@ -222,124 +224,10 @@ static void draw_and_commit(tr_wl_panel_t *p) {
     p->dirty = false;
 }
 
-typedef struct {
-    tr_wl_panel_t *panel;
-    uint16_t host_port;
-    bool fuzz_mode;
-} tr_refresh_job_t;
-
-static void *refresh_worker_main(void *arg) {
-    tr_refresh_job_t *job = (tr_refresh_job_t *)arg;
-    tr_wl_panel_t *p = job->panel;
-
-    tr_panel_state_t *snap = (tr_panel_state_t *)calloc(1, sizeof(*snap));
-    if (snap) {
-        tr_panel_refresh_live_state(snap, job->host_port, job->fuzz_mode);
-    }
-
-    if (p->refresh_mu_init) {
-        pthread_mutex_lock(&p->refresh_mu);
-        free(p->refresh_result);
-        p->refresh_result = snap;
-        p->refresh_done = true;
-        pthread_mutex_unlock(&p->refresh_mu);
-    } else {
-        free(snap);
-    }
-
-    if (p->wake_evfd >= 0) {
-        uint64_t one = 1;
-        ssize_t wr = write(p->wake_evfd, &one, sizeof(one));
-        (void)wr;
-    }
-
-    free(job);
-    return NULL;
-}
-
-void tr_panel_invalidate_refresh(tr_wl_panel_t *p) {
-    if (!p) return;
-    p->refresh_gen++;
-    if (p->refresh_thread_active) {
-        p->refresh_queued = true;
-    }
-}
-
-void tr_panel_start_refresh_async(tr_wl_panel_t *p) {
-    if (!p || !p->refresh_mu_init) return;
-    if (p->refresh_thread_active) {
-        p->refresh_queued = true;
-        return;
-    }
-    tr_refresh_job_t *job = (tr_refresh_job_t *)calloc(1, sizeof(*job));
-    if (!job) return;
-    job->panel = p;
-    job->host_port = p->cfg.host_port;
-    job->fuzz_mode = (p->cfg.fuzz_steps > 0);
-    p->refresh_start_gen = p->refresh_gen;
-
-    pthread_mutex_lock(&p->refresh_mu);
-    p->refresh_done = false;
-    pthread_mutex_unlock(&p->refresh_mu);
-
-    if (pthread_create(&p->refresh_thread, NULL, refresh_worker_main, job) == 0) {
-        p->refresh_thread_active = true;
-    } else {
-        free(job);
-    }
-}
-
-void tr_panel_poll_refresh_result(tr_wl_panel_t *p) {
-    if (!p || !p->refresh_thread_active || !p->refresh_mu_init) return;
-
-    bool done = false;
-    tr_panel_state_t *snap = NULL;
-    pthread_mutex_lock(&p->refresh_mu);
-    if (p->refresh_done) {
-        done = true;
-        snap = p->refresh_result;
-        p->refresh_result = NULL;
-        p->refresh_done = false;
-    }
-    pthread_mutex_unlock(&p->refresh_mu);
-    if (!done) return;
-
-    pthread_join(p->refresh_thread, NULL);
-    p->refresh_thread_active = false;
-
-    if (snap) {
-        if (p->refresh_start_gen == p->refresh_gen) {
-            tr_panel_merge_live_state(&p->state, snap);
-            tr_panel_relayout(p);
-        }
-        free(snap);
-    }
-    p->last_refresh_ms = tr_panel_monotonic_ms();
-    if (p->refresh_queued) {
-        p->refresh_queued = false;
-        tr_panel_start_refresh_async(p);
-    }
-}
-
-void tr_panel_cleanup_refresh(tr_wl_panel_t *p) {
-    if (!p) return;
-    if (p->refresh_thread_active) {
-        pthread_join(p->refresh_thread, NULL);
-        p->refresh_thread_active = false;
-    }
-    if (p->refresh_mu_init) {
-        pthread_mutex_lock(&p->refresh_mu);
-        free(p->refresh_result);
-        p->refresh_result = NULL;
-        p->refresh_done = false;
-        pthread_mutex_unlock(&p->refresh_mu);
-        pthread_mutex_destroy(&p->refresh_mu);
-        p->refresh_mu_init = false;
-    }
-    p->refresh_queued = false;
-}
-
 int tr_panel_run(const tr_panel_config_t *cfg) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_panel_x11_run(cfg);
+    }
     tr_wl_panel_t p;
     memset(&p, 0, sizeof(p));
     if (cfg) p.cfg = *cfg;

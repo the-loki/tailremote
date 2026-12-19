@@ -6,6 +6,7 @@
 #include "panel/tr_panel.h"
 #include "tr_settings.h"
 #include "tr_tailscale.h"
+#include "util/tr_display_backend.h"
 #include "util/tr_hypr.h"
 
 #include <arpa/inet.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -63,12 +65,14 @@ static void print_help(void) {
     printf(
         "TailRemote %s (Linux / Omarchy native host)\n\n"
         "Usage:\n"
-        "  tailremote                  Open the native Wayland Hub UI (or 'up' when headless)\n"
-        "  tailremote panel [options]  Open the native Wayland / Omarchy Hub UI\n"
+        "  tailremote                  Open the native Hub UI (Wayland or X11/XFCE4, or 'up' when headless)\n"
+        "  tailremote panel [options]  Open the native Wayland / X11 / Omarchy Hub UI\n"
         "  tailremote up [options]     Start the TailRemote host server\n"
         "  tailremote status           Show Tailscale, display, encoder, and Omarchy status\n"
         "  tailremote --version, -v    Print version\n"
         "  tailremote --help, -h       Show this help\n\n"
+        "Global options:\n"
+        "  --backend <wayland|x11|auto> Force display backend (overrides TAILREMOTE_BACKEND)\n\n"
         "Options for 'panel':\n"
         "  --port <N>                  Local host HTTP port to query (default: 7442)\n"
         "  --theme <colors.toml>       Override Omarchy theme palette file\n"
@@ -255,11 +259,15 @@ static void print_local_diagnostics(void) {
     const char *sess_type = getenv("XDG_SESSION_TYPE");
     const char *desktop = getenv("XDG_CURRENT_DESKTOP");
     const char *wl_dpy = getenv("WAYLAND_DISPLAY");
+    const char *x11_dpy = getenv("DISPLAY");
     const char *hypr_sig = getenv("HYPRLAND_INSTANCE_SIGNATURE");
-    printf("Env:        %s/%s, WAYLAND_DISPLAY=%s, hyprland=%s\n",
+    tr_display_backend_t backend = tr_display_backend_get();
+    printf("Env:        %s/%s, backend=%s, WAYLAND_DISPLAY=%s, DISPLAY=%s, hyprland=%s\n",
            (sess_type && sess_type[0]) ? sess_type : "unset",
            (desktop && desktop[0]) ? desktop : "unset",
+           tr_display_backend_name(backend),
            (wl_dpy && wl_dpy[0]) ? wl_dpy : "unset",
+           (x11_dpy && x11_dpy[0]) ? x11_dpy : "unset",
            (hypr_sig && hypr_sig[0]) ? "yes" : "no");
 
     const char *render_state = "none";
@@ -285,9 +293,16 @@ static void print_local_diagnostics(void) {
     }
 
     const char *pw_state = probe_pipewire_state();
-    bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");
-    printf("Subsystems: pipewire=%s, wl-clipboard=%s\n",
-           pw_state, has_wl_clip ? "ok" : "missing");
+    if (backend == TR_BACKEND_X11) {
+        bool has_xclip = has_executable_in_path("xclip");
+        bool has_xsel = has_executable_in_path("xsel");
+        printf("Subsystems: pipewire=%s, x11-clipboard=%s\n",
+               pw_state, has_xclip ? "xclip" : (has_xsel ? "xsel" : "missing"));
+    } else {
+        bool has_wl_clip = has_executable_in_path("wl-copy") && has_executable_in_path("wl-paste");
+        printf("Subsystems: pipewire=%s, wl-clipboard=%s\n",
+               pw_state, has_wl_clip ? "ok" : "missing");
+    }
     printf("Logs:       journalctl --user -u tailremote-host.service -n 50 --no-pager\n");
 }
 
@@ -301,6 +316,9 @@ static void append_meta(char *buf, size_t cap, size_t *len, const char *part) {
 }
 
 static const char *detect_platform_tag(const tr_jv_t *status_root) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_display_is_xfce() ? "linux/xfce4" : "linux/x11";
+    }
     if (status_root != NULL) {
         if (tr_jv_is_obj(tr_jv_get(status_root, "omarchy"))) {
             return "linux/omarchy";
@@ -646,35 +664,105 @@ static int cmd_panel(int argc, char **argv) {
     return tr_panel_run(&cfg);
 }
 
+static bool flag_takes_value(const char *arg) {
+    return strcmp(arg, "--port") == 0 ||
+           strcmp(arg, "--https-port") == 0 ||
+           strcmp(arg, "--web-dir") == 0 ||
+           strcmp(arg, "--token") == 0 ||
+           strcmp(arg, "--theme") == 0 ||
+           strcmp(arg, "--render-preview") == 0 ||
+           strcmp(arg, "--scale") == 0 ||
+           strcmp(arg, "--fuzz-seed") == 0 ||
+           strcmp(arg, "--fuzz-steps") == 0;
+}
+
+static int apply_backend_cli(const char *val) {
+    if (!val || !val[0]) {
+        fprintf(stderr, "Missing value for --backend (expected wayland, x11, or auto)\n");
+        return -1;
+    }
+    if (strcasecmp(val, "x11") == 0) {
+        tr_display_backend_set_override(TR_BACKEND_X11);
+        return 0;
+    }
+    if (strcasecmp(val, "wayland") == 0) {
+        tr_display_backend_set_override(TR_BACKEND_WAYLAND);
+        return 0;
+    }
+    if (strcasecmp(val, "auto") == 0) {
+        const char *hypr = getenv("HYPRLAND_INSTANCE_SIGNATURE");
+        tr_display_backend_t auto_b = tr_display_backend_select(
+            NULL,
+            getenv("XDG_SESSION_TYPE"),
+            getenv("WAYLAND_DISPLAY"),
+            getenv("DISPLAY"),
+            getenv("XDG_CURRENT_DESKTOP"),
+            hypr && hypr[0] != '\0');
+        unsetenv("TAILREMOTE_BACKEND");
+        tr_display_backend_set_override(auto_b);
+        return 0;
+    }
+    fprintf(stderr, "Invalid --backend value: %s (expected wayland, x11, or auto)\n", val);
+    return -1;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        const char *wl = getenv("WAYLAND_DISPLAY");
-        if (wl && wl[0] != '\0') {
-            return cmd_panel(0, NULL);
+    char **fargv = (char **)calloc((size_t)(argc > 0 ? argc : 1) + 1, sizeof(char *));
+    if (!fargv) return 1;
+    int fargc = 0;
+    if (argc > 0) fargv[fargc++] = argv[0];
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--backend") == 0) {
+            if (i + 1 >= argc || apply_backend_cli(argv[++i]) != 0) {
+                free(fargv);
+                return 1;
+            }
+            continue;
         }
-        return cmd_up(0, NULL);
+        if (strncmp(argv[i], "--backend=", 10) == 0) {
+            if (apply_backend_cli(argv[i] + 10) != 0) {
+                free(fargv);
+                return 1;
+            }
+            continue;
+        }
+        fargv[fargc++] = argv[i];
+        if (flag_takes_value(argv[i]) && i + 1 < argc) {
+            fargv[fargc++] = argv[++i];
+        }
     }
-    if (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0) {
+
+    int rc = 1;
+    if (fargc < 2) {
+        const char *wl = getenv("WAYLAND_DISPLAY");
+        const char *dpy = getenv("DISPLAY");
+        tr_display_backend_t backend = tr_display_backend_get();
+        if ((backend == TR_BACKEND_WAYLAND && wl && wl[0] != '\0') ||
+            (backend == TR_BACKEND_X11 && dpy && dpy[0] != '\0')) {
+            rc = cmd_panel(0, NULL);
+        } else {
+            rc = cmd_up(0, NULL);
+        }
+    } else if (strcmp(fargv[1], "--version") == 0 || strcmp(fargv[1], "-v") == 0) {
         printf("tailremote %s (%s)\n", TAILREMOTE_VERSION, detect_platform_tag(NULL));
-        return 0;
-    }
-    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        rc = 0;
+    } else if (strcmp(fargv[1], "--help") == 0 || strcmp(fargv[1], "-h") == 0) {
         print_help();
-        return 0;
+        rc = 0;
+    } else if (strcmp(fargv[1], "status") == 0) {
+        rc = cmd_status(fargc - 2, fargv + 2);
+    } else if (strcmp(fargv[1], "panel") == 0) {
+        rc = cmd_panel(fargc - 2, fargv + 2);
+    } else if (strcmp(fargv[1], "--render-preview") == 0) {
+        rc = cmd_panel(fargc - 1, fargv + 1);
+    } else if (strcmp(fargv[1], "up") == 0) {
+        rc = cmd_up(fargc - 2, fargv + 2);
+    } else {
+        fprintf(stderr, "Unknown command: %s\n\n", fargv[1]);
+        print_help();
+        rc = 1;
     }
-    if (strcmp(argv[1], "status") == 0) {
-        return cmd_status(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[1], "panel") == 0) {
-        return cmd_panel(argc - 2, argv + 2);
-    }
-    if (strcmp(argv[1], "--render-preview") == 0) {
-        return cmd_panel(argc - 1, argv + 1);
-    }
-    if (strcmp(argv[1], "up") == 0) {
-        return cmd_up(argc - 2, argv + 2);
-    }
-    fprintf(stderr, "Unknown command: %s\n\n", argv[1]);
-    print_help();
-    return 1;
+    free(fargv);
+    return rc;
 }

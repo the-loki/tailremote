@@ -1,5 +1,6 @@
 #include "tr_omarchy.h"
 #include "tr_proc.h"
+#include "util/tr_display_backend.h"
 #include "util/tr_proc_internal.h"
 
 #include <ctype.h>
@@ -322,7 +323,8 @@ static const char *const k_ai_clis[] = {
     "claude", "codex", "opencode", "gemini", "copilot", NULL
 };
 static const char *const k_terminals[] = {
-    "xdg-terminal-exec", "ghostty", "alacritty", "kitty", "foot", NULL
+    "xdg-terminal-exec", "ghostty", "alacritty", "kitty", "foot",
+    "xfce4-terminal", "xterm", NULL
 };
 
 static const char *find_first_in_path(const char *const *names) {
@@ -344,7 +346,26 @@ bool tr_omarchy_detect_ai_cli(char *out_name, size_t cap) {
 }
 
 pid_t tr_omarchy_copy_text_spawn(const char *text) {
-    if (!text || !*text || !tr_proc_find_in_path("wl-copy")) return -1;
+    if (!text || !*text) return -1;
+
+    char *xclip_argv[] = { "xclip", "-selection", "clipboard", "-i", NULL };
+    char *xsel_argv[]  = { "xsel", "--clipboard", "--input", NULL };
+    char *wl_argv[]    = { "wl-copy", "--type", "text/plain;charset=utf-8", NULL };
+    char **argv = NULL;
+
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        if (tr_proc_find_in_path("xclip")) {
+            argv = xclip_argv;
+        } else if (tr_proc_find_in_path("xsel")) {
+            argv = xsel_argv;
+        } else {
+            return -1;
+        }
+    } else if (tr_proc_find_in_path("wl-copy")) {
+        argv = wl_argv;
+    } else {
+        return -1;
+    }
 
     int mfd = memfd_create("tr-clip", MFD_CLOEXEC);
     if (mfd < 0) return -1;
@@ -386,7 +407,6 @@ pid_t tr_omarchy_copy_text_spawn(const char *text) {
         }
         tr_proc_close_fds_from(3);
 
-        char *argv[] = { "wl-copy", "--type", "text/plain;charset=utf-8", NULL };
         execvp(argv[0], argv);
         _exit(127);
     }
@@ -425,8 +445,11 @@ static bool build_ai_terminal_argv(const char *prompt, const char *argv[8],
 
     int argc = 0;
     argv[argc++] = term;
-    if (strcmp(term, "ghostty") == 0 || strcmp(term, "alacritty") == 0) {
+    if (strcmp(term, "ghostty") == 0 || strcmp(term, "alacritty") == 0 ||
+        strcmp(term, "xterm") == 0) {
         argv[argc++] = "-e";
+    } else if (strcmp(term, "xfce4-terminal") == 0) {
+        argv[argc++] = "-x";
     } else if (strcmp(term, "kitty") == 0) {
         argv[argc++] = "--";
     }

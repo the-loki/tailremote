@@ -2,6 +2,7 @@
 
 #include "tr_input.h"
 #include "input/tr_input_hypr.h"
+#include "input/tr_input_x11.h"
 #include "input/tr_input_xkb.h"
 
 #include <errno.h>
@@ -57,6 +58,9 @@ typedef struct tr_input_output {
 } tr_input_output_t;
 
 struct tr_input {
+    bool is_x11;
+    tr_input_x11_t *x11;
+
     pthread_mutex_t lock;
 
     struct wl_display *display;

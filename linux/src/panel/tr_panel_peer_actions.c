@@ -1,6 +1,7 @@
 #include "tr_panel_peer_actions.h"
 #include "tr_panel_browser.h"
 #include "tr_proc.h"
+#include "util/tr_display_backend.h"
 
 static bool is_valid_http_url(const char *url) {
     if (!url) return false;
@@ -81,7 +82,9 @@ static void launch_peer_url(const char *url) {
 
     const char *argv[] = { "xdg-open", url_buf, NULL };
     const char *unset_display[] = { "DISPLAY", NULL };
-    (void)tr_proc_spawn_detached(argv, getenv("WAYLAND_DISPLAY") != NULL ? unset_display : NULL);
+    bool unset = (tr_display_backend_get() == TR_BACKEND_WAYLAND &&
+                  getenv("WAYLAND_DISPLAY") != NULL);
+    (void)tr_proc_spawn_detached(argv, unset ? unset_display : NULL);
 }
 
 typedef struct {

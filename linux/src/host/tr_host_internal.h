@@ -22,6 +22,16 @@
 #define TR_MAX_SESSIONS              8
 #define TR_MAX_DISPLAYS              16
 #define TR_MAX_AUTH_TRACK            64
+#ifndef TR_CLIP_SUPPRESS_MAX
+#define TR_CLIP_SUPPRESS_MAX         8
+#endif
+#define TR_CLIP_PUSH_MAX_JSON        65536u
+
+typedef struct {
+    uint64_t hash;
+    size_t len;
+    bool is_rich;
+} tr_clip_suppress_t;
 
 typedef struct {
     bool active;
@@ -113,6 +123,9 @@ struct tr_host {
     pthread_mutex_t direct_ctrl_mu;
     pthread_mutex_t vdisp_mu;
     pthread_mutex_t sleep_inhibit_mu;
+    pthread_mutex_t clip_watch_mu;
+    tr_clip_suppress_t clip_suppress[TR_CLIP_SUPPRESS_MAX];
+    size_t clip_suppress_count;
     bool stopping;
     uint64_t direct_auth_gen;
     int pending_offers;
@@ -123,10 +136,10 @@ struct tr_host {
     char last_session_error[256];
 
     pthread_t reaper_thread;
-    bool reaper_started;
+    atomic_bool reaper_started;
     pthread_mutex_t reaper_mu;
     pthread_cond_t reaper_cv;
-    bool reaper_stop;
+    atomic_bool reaper_stop;
     atomic_bool update_stop;
 };
 
@@ -144,6 +157,11 @@ bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
 void tr_host_wake_reaper(tr_host_t *host);
 bool tr_host_update_idle_state_locked(tr_host_t *host);
 void tr_host_reap_stale_sessions(tr_host_t *host);
+void tr_host_note_clipboard_write(tr_host_t *host, const uint8_t *data, size_t len, bool is_rich);
+char *tr_host_format_clipboard_msg(bool is_rich, const uint8_t *text, size_t text_len,
+                                   bool fetch_only, size_t *out_len);
+void tr_host_broadcast_clip_event(tr_host_t *host, bool is_rich,
+                                  const uint8_t *text, size_t text_len, bool fetch_only);
 
 /* tr_host_http.c */
 void tr_host_get_caller_ip(const tr_host_t *host, const tailhttp_req_t *req, bool is_direct_req,

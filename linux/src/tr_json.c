@@ -103,6 +103,9 @@ void tr_jb_init(tr_jb_t *jb, size_t initial_cap) {
 
 void tr_jb_free(tr_jb_t *jb) {
     if (!jb) return;
+    if (jb->buf && jb->cap > 0) {
+        explicit_bzero(jb->buf, jb->cap);
+    }
     free(jb->buf);
     memset(jb, 0, sizeof(*jb));
 }

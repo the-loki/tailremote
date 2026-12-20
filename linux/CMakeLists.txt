@@ -616,6 +616,27 @@ if(BUILD_TESTING)
   target_link_libraries(test_host_transfer_x11 PRIVATE m)
   add_test(NAME test_host_transfer_x11 COMMAND test_host_transfer_x11)
 
+  add_executable(test_host_clip_watch
+    tests/test_host_clip_watch.c
+    src/host/tr_host.c
+    src/tr_json.c
+  )
+  target_include_directories(test_host_clip_watch PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc/include"
+  )
+  target_compile_definitions(test_host_clip_watch PRIVATE
+    _GNU_SOURCE
+    TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
+  )
+  target_compile_options(test_host_clip_watch PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_host_clip_watch PRIVATE pthread m)
+  add_test(NAME test_host_clip_watch COMMAND test_host_clip_watch)
+
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(

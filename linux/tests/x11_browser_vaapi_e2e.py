@@ -370,6 +370,116 @@ def start_xvfb(base_env: dict[str, str], tmp_root: Path) -> tuple[subprocess.Pop
     return proc, display, xauth_file
 
 
+def spawn_secret_clipboard_owner(env: dict[str, str], secret_text: str) -> subprocess.Popen[str]:
+    """Run a tiny X11 CLIPBOARD owner advertising x-kde-passwordManagerHint."""
+    script = r"""
+import ctypes, os, signal, sys
+
+secret = sys.argv[1].encode("utf-8")
+lib = ctypes.CDLL("libX11.so.6")
+lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+lib.XOpenDisplay.restype = ctypes.c_void_p
+lib.XDefaultScreen.argtypes = [ctypes.c_void_p]
+lib.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.XRootWindow.restype = ctypes.c_ulong
+lib.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+lib.XCreateSimpleWindow.restype = ctypes.c_ulong
+lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+lib.XInternAtom.restype = ctypes.c_ulong
+lib.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+lib.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+lib.XGetSelectionOwner.restype = ctypes.c_ulong
+lib.XFlush.argtypes = [ctypes.c_void_p]
+lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+lib.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+
+class XSelectionRequestEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p), ("owner", ctypes.c_ulong), ("requestor", ctypes.c_ulong),
+        ("selection", ctypes.c_ulong), ("target", ctypes.c_ulong), ("property", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+    ]
+
+class XSelectionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+        ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong),
+    ]
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xselectionrequest", XSelectionRequestEvent),
+                ("xselection", XSelectionEvent), ("pad", ctypes.c_long * 24)]
+
+dpy = lib.XOpenDisplay(None)
+assert dpy
+root = lib.XRootWindow(dpy, lib.XDefaultScreen(dpy))
+win = lib.XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0)
+a_clip = lib.XInternAtom(dpy, b"CLIPBOARD", 0)
+a_targets = lib.XInternAtom(dpy, b"TARGETS", 0)
+a_ts = lib.XInternAtom(dpy, b"TIMESTAMP", 0)
+a_utf8 = lib.XInternAtom(dpy, b"UTF8_STRING", 0)
+a_hint = lib.XInternAtom(dpy, b"x-kde-passwordManagerHint", 0)
+a_atom = 4
+a_integer = 19
+
+lib.XSetSelectionOwner(dpy, a_clip, win, 0)
+lib.XFlush(dpy)
+assert lib.XGetSelectionOwner(dpy, a_clip) == win
+print("READY", flush=True)
+
+ev = XEvent()
+while True:
+    lib.XNextEvent(dpy, ctypes.byref(ev))
+    if ev.type != 30:  # SelectionRequest
+        continue
+    req = ev.xselectionrequest
+    prop = req.property if req.property else req.target
+    out_prop = 0
+    if req.target == a_targets:
+        arr = (ctypes.c_ulong * 4)(a_targets, a_ts, a_utf8, a_hint)
+        lib.XChangeProperty(dpy, req.requestor, prop, a_atom, 32, 0, arr, 4)
+        out_prop = prop
+    elif req.target == a_ts:
+        ts = (ctypes.c_ulong * 1)(4242)
+        lib.XChangeProperty(dpy, req.requestor, prop, a_integer, 32, 0, ts, 1)
+        out_prop = prop
+    elif req.target == a_utf8:
+        buf = ctypes.create_string_buffer(secret, len(secret))
+        lib.XChangeProperty(dpy, req.requestor, prop, a_utf8, 8, 0, buf, len(secret))
+        out_prop = prop
+    resp = XEvent()
+    resp.xselection.type = 31  # SelectionNotify
+    resp.xselection.display = dpy
+    resp.xselection.requestor = req.requestor
+    resp.xselection.selection = req.selection
+    resp.xselection.target = req.target
+    resp.xselection.property = out_prop
+    resp.xselection.time = req.time
+    lib.XSendEvent(dpy, req.requestor, 0, 0, ctypes.byref(resp))
+    lib.XFlush(dpy)
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, secret_text],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    line = proc.stdout.readline().strip()
+    if line != "READY":
+        err = proc.stderr.read() if proc.stderr else ""
+        terminate_proc(proc, "secret-clip-owner")
+        raise RuntimeError(f"secret clipboard owner failed: line={line!r} err={err}")
+    return proc
+
+
 def run_e2e(host_bin: Path, web_dir: Path) -> None:
     render_node = Path("/dev/dri/renderD128")
     if not render_node.exists() or not os.access(render_node, os.R_OK | os.W_OK):
@@ -392,6 +502,7 @@ def run_e2e(host_bin: Path, web_dir: Path) -> None:
     dbus_proc: subprocess.Popen[bytes] | None = None
     host_proc: subprocess.Popen[bytes] | None = None
     chrome_proc: subprocess.Popen[bytes] | None = None
+    secret_owner_proc: subprocess.Popen[str] | None = None
     cdp: CDPClient | None = None
     color_win: ColorWindow | None = None
     shm_before = list_shm_ids()
@@ -523,9 +634,24 @@ def run_e2e(host_bin: Path, web_dir: Path) -> None:
             {
                 "source": (
                     "window.__trE2ePcs = [];"
+                    "window.__trE2eDcMsgs = [];"
+                    "function __trHookDc(ch) {"
+                    "  if (!ch || ch.__trHooked) return;"
+                    "  ch.__trHooked = true;"
+                    "  ch.addEventListener('message', (ev) => {"
+                    "    if (typeof ev.data === 'string') window.__trE2eDcMsgs.push(ev.data);"
+                    "  });"
+                    "}"
                     "const _OrigPC = window.RTCPeerConnection;"
                     "window.RTCPeerConnection = function(...args) {"
                     "  const pc = new _OrigPC(...args);"
+                    "  const _origCreateDc = pc.createDataChannel.bind(pc);"
+                    "  pc.createDataChannel = function(...dargs) {"
+                    "    const ch = _origCreateDc(...dargs);"
+                    "    __trHookDc(ch);"
+                    "    return ch;"
+                    "  };"
+                    "  pc.addEventListener('datachannel', (ev) => __trHookDc(ev.channel));"
                     "  window.__trE2ePcs.push(pc);"
                     "  return pc;"
                     "};"
@@ -614,6 +740,67 @@ def run_e2e(host_bin: Path, web_dir: Path) -> None:
         assert xclip_val == probe_text, f"xclip mismatch: got {xclip_val!r}"
         print("    clipboard roundtrip PASS (HTTP POST/GET + xclip)")
 
+        # Outbound X11 clipboard push over real WebRTC DataChannel (text + password-hint block).
+        before_dc = list(cdp.evaluate("window.__trE2eDcMsgs.slice()", sid, await_promise=False) or [])
+        push_text = f"tr-push-e2e-{secrets.token_hex(6)}"
+        subprocess.run(
+            ["xclip", "-selection", "clipboard", "-i"],
+            input=push_text.encode("utf-8"),
+            env=base_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=5.0,
+        )
+        pushed_msg: dict[str, Any] | None = None
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            msgs = cdp.evaluate("window.__trE2eDcMsgs.slice()", sid, await_promise=False) or []
+            for raw_msg in msgs[len(before_dc):]:
+                try:
+                    parsed = json.loads(raw_msg)
+                except ValueError:
+                    continue
+                if parsed.get("type") == "clipboard-text" and parsed.get("text") == push_text:
+                    pushed_msg = parsed
+                    break
+            if pushed_msg is not None:
+                break
+            time.sleep(0.1)
+        if pushed_msg is None:
+            msgs = cdp.evaluate("window.__trE2eDcMsgs.slice()", sid, await_promise=False) or []
+            raise AssertionError(f"Did not receive outbound clipboard-text over DataChannel; msgs={msgs[len(before_dc):]}")
+        toast_info = cdp.evaluate(
+            "(() => { const el = document.getElementById('transferToast'); return el ? { hidden: el.hidden, text: el.textContent || '' } : null; })()",
+            sid, await_promise=False,
+        )
+        print(f"    outbound clipboard-text DataChannel push PASS (toast={toast_info})")
+
+        # Password-manager hint must NOT push clipboard-text, clipboard-rich, or fetch:true.
+        before_secret = list(cdp.evaluate("window.__trE2eDcMsgs.slice()", sid, await_promise=False) or [])
+        secret_text = f"tr-secret-never-push-{secrets.token_hex(6)}"
+        secret_owner_proc = spawn_secret_clipboard_owner(base_env, secret_text)
+        time.sleep(1.5)
+        after_secret = cdp.evaluate("window.__trE2eDcMsgs.slice()", sid, await_promise=False) or []
+        new_msgs = after_secret[len(before_secret):]
+        for raw_msg in new_msgs:
+            if secret_text in raw_msg:
+                raise AssertionError("Secret clipboard text leaked over DataChannel!")
+            try:
+                parsed = json.loads(raw_msg)
+            except ValueError:
+                continue
+            if parsed.get("type") in ("clipboard-text", "clipboard-rich"):
+                raise AssertionError(f"Password-manager clipboard leaked event: {parsed}")
+        toast_after = cdp.evaluate(
+            "(() => { const el = document.getElementById('transferToast'); return el ? (el.textContent || '') : ''; })()",
+            sid, await_promise=False,
+        ) or ""
+        assert secret_text not in toast_after, "Secret clipboard text leaked into toast!"
+        terminate_proc(secret_owner_proc, "secret-clip-owner")
+        secret_owner_proc = None
+        print("    password-manager hint suppression over DataChannel PASS")
+
         # Close Chromium cleanly and stop host gracefully.
         cdp.close()
         cdp = None
@@ -639,6 +826,7 @@ def run_e2e(host_bin: Path, web_dir: Path) -> None:
             except Exception:
                 pass
         for proc, name in (
+            (secret_owner_proc, "secret-clip-owner"),
             (chrome_proc, "chromium"),
             (host_proc, "tailremote"),
             (dbus_proc, "dbus-run-session"),

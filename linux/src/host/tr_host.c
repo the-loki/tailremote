@@ -1,6 +1,8 @@
+#include "tr_clipboard_x11.h"
 #include "tr_host_internal.h"
 #include "tr_serve_error_log.h"
 #include "tr_settings.h"
+#include "util/tr_display_backend.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -194,9 +196,11 @@ void tr_host_sync_sleep_inhibit(tr_host_t *host) {
     pthread_mutex_lock(&host->sleep_inhibit_mu);
     pthread_mutex_lock(&host->mu);
     bool any_connected = host_any_session_connected_locked(host);
+    bool wake = atomic_load_explicit(&host->reaper_started, memory_order_acquire);
     pthread_mutex_unlock(&host->mu);
     tr_sleep_inhibit_set(&host->sleep_inhibit, any_connected);
     pthread_mutex_unlock(&host->sleep_inhibit_mu);
+    if (wake) tr_host_wake_reaper(host);
 }
 
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s) {
@@ -417,6 +421,160 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
     return now + 6ULL * 3600ULL * 1000ULL;
 }
 
+static char *copy_static_msg(const char *s, size_t *out_len) {
+    size_t n = strlen(s);
+    char *copy = (char *)malloc(n + 1);
+    if (!copy) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    memcpy(copy, s, n + 1);
+    if (out_len) *out_len = n;
+    return copy;
+}
+
+static size_t drain_clip_suppress(tr_host_t *host, tr_clip_suppress_t out[TR_CLIP_SUPPRESS_MAX]) {
+    pthread_mutex_lock(&host->clip_watch_mu);
+    size_t n = host->clip_suppress_count;
+    if (n > 0) {
+        memcpy(out, host->clip_suppress, n * sizeof(out[0]));
+        memset(host->clip_suppress, 0, sizeof(host->clip_suppress));
+        host->clip_suppress_count = 0;
+    }
+    pthread_mutex_unlock(&host->clip_watch_mu);
+    return n;
+}
+
+void tr_host_note_clipboard_write(tr_host_t *host, const uint8_t *data, size_t len, bool is_rich) {
+    if (!host) return;
+    if (!is_rich && (!data || len == 0)) return;
+
+    tr_clip_suppress_t entry;
+    memset(&entry, 0, sizeof(entry));
+    if (is_rich) {
+        entry.is_rich = true;
+    } else {
+        entry.hash = tr_clipboard_x11_text_hash(data, len);
+        entry.len = len;
+    }
+
+    pthread_mutex_lock(&host->clip_watch_mu);
+    if (host->clip_suppress_count >= TR_CLIP_SUPPRESS_MAX) {
+        memmove(&host->clip_suppress[0], &host->clip_suppress[1],
+                (TR_CLIP_SUPPRESS_MAX - 1) * sizeof(host->clip_suppress[0]));
+        host->clip_suppress_count = TR_CLIP_SUPPRESS_MAX - 1;
+    }
+    host->clip_suppress[host->clip_suppress_count++] = entry;
+    bool wake = atomic_load_explicit(&host->reaper_started, memory_order_acquire);
+    pthread_mutex_unlock(&host->clip_watch_mu);
+
+    if (wake) tr_host_wake_reaper(host);
+}
+
+char *tr_host_format_clipboard_msg(bool is_rich, const uint8_t *text, size_t text_len,
+                                   bool fetch_only, size_t *out_len) {
+    static const char kFetchJson[] = "{\"type\":\"clipboard-text\",\"fetch\":true}";
+    static const char kRichJson[] = "{\"type\":\"clipboard-rich\"}";
+
+    if (is_rich) {
+        return copy_static_msg(kRichJson, out_len);
+    }
+    if (fetch_only || !text || text_len > TR_CLIP_PUSH_MAX_JSON) {
+        return copy_static_msg(kFetchJson, out_len);
+    }
+
+    tr_jb_t jb;
+    tr_jb_init(&jb, text_len + 64);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_str(&jb, "type", "clipboard-text");
+    tr_jb_key(&jb, "text");
+    tr_jb_strn(&jb, (const char *)text, text_len);
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    if (!json) {
+        if (out_len) *out_len = 0;
+        return NULL;
+    }
+    if (jlen > TR_CLIP_PUSH_MAX_JSON) {
+        explicit_bzero(json, jlen);
+        free(json);
+        return copy_static_msg(kFetchJson, out_len);
+    }
+    if (out_len) *out_len = jlen;
+    return json;
+}
+
+void tr_host_broadcast_clip_event(tr_host_t *host, bool is_rich,
+                                  const uint8_t *text, size_t text_len, bool fetch_only) {
+    static const char kFetchJson[] = "{\"type\":\"clipboard-text\",\"fetch\":true}";
+    if (!host) return;
+    size_t msg_len = 0;
+    char *msg = tr_host_format_clipboard_msg(is_rich, text, text_len, fetch_only, &msg_len);
+    if (!msg) return;
+    bool is_fetch_fallback = (!is_rich && strcmp(msg, kFetchJson) == 0);
+
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (!s || !s->rtc || !atomic_load(&s->connected)) continue;
+        int rc = tailrtc_send_datachannel(s->rtc, msg, msg_len);
+        if (rc == -1 && !is_rich && !is_fetch_fallback) {
+            (void)tailrtc_send_datachannel(s->rtc, kFetchJson, sizeof(kFetchJson) - 1);
+        }
+    }
+    pthread_mutex_unlock(&host->mu);
+
+    explicit_bzero(msg, msg_len);
+    free(msg);
+}
+
+static void poll_x11_clipboard_watch(tr_host_t *host, tr_clip_x11_watch_t **watchp,
+                                     uint64_t *next_open_retry_ms, bool any_connected) {
+    if (!any_connected || tr_display_backend_get() != TR_BACKEND_X11) {
+        if (*watchp) {
+            tr_clip_x11_watch_close(*watchp);
+            *watchp = NULL;
+        }
+        tr_clip_suppress_t stale[TR_CLIP_SUPPRESS_MAX];
+        (void)drain_clip_suppress(host, stale);
+        *next_open_retry_ms = 0;
+        return;
+    }
+
+    uint64_t now = tr_host_now_ms();
+    if (!*watchp) {
+        if (now < *next_open_retry_ms) return;
+        *watchp = tr_clip_x11_watch_open();
+        if (!*watchp) {
+            *next_open_retry_ms = now + 2000ULL;
+            return;
+        }
+        *next_open_retry_ms = 0;
+    }
+
+    tr_clip_suppress_t pending[TR_CLIP_SUPPRESS_MAX];
+    size_t n = drain_clip_suppress(host, pending);
+    for (size_t i = 0; i < n; ++i) {
+        tr_clip_x11_watch_note_written(*watchp, pending[i].hash, pending[i].len, pending[i].is_rich);
+    }
+
+    uint8_t *text = NULL;
+    size_t text_len = 0;
+    bool fetch_only = false;
+    tr_clip_evt_kind_t kind = tr_clip_x11_watch_poll(*watchp, &text, &text_len, &fetch_only,
+                                                     &host->reaper_stop);
+    if (kind == TR_CLIP_EVT_TEXT) {
+        tr_host_broadcast_clip_event(host, false, text, text_len, fetch_only);
+    } else if (kind == TR_CLIP_EVT_RICH) {
+        tr_host_broadcast_clip_event(host, true, NULL, 0, false);
+    }
+    if (text) {
+        if (text_len > 0) explicit_bzero(text, text_len);
+        free(text);
+    }
+}
+
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
     uint64_t start_ms = tr_host_now_ms();
@@ -424,6 +582,8 @@ static void *reaper_thread_main(void *arg) {
     const char *upd_env = getenv("TAILREMOTE_UPDATE_URL");
     uint64_t next_update_check_ms = start_ms + ((upd_env && upd_env[0]) ? 1000ULL : 5000ULL);
     bool ts_needs_recovery = false;
+    tr_clip_x11_watch_t *clip_watch = NULL;
+    uint64_t next_clip_open_retry_ms = 0;
 
     pthread_mutex_lock(&host->mu);
     if (!host->cfg.direct_mode) {
@@ -434,25 +594,39 @@ static void *reaper_thread_main(void *arg) {
     pthread_mutex_unlock(&host->mu);
 
     pthread_mutex_lock(&host->reaper_mu);
-    while (!host->reaper_stop) {
+    while (!atomic_load_explicit(&host->reaper_stop, memory_order_acquire)) {
         pthread_mutex_unlock(&host->reaper_mu);
         pthread_mutex_lock(&host->mu);
         bool idle_pending = tr_vdisp_idle_pending(&host->vdisp);
+        bool any_connected = host_any_session_connected_locked(host);
         pthread_mutex_unlock(&host->mu);
+        bool watch_clip = any_connected && (tr_display_backend_get() == TR_BACKEND_X11);
         pthread_mutex_lock(&host->reaper_mu);
-        if (host->reaper_stop) break;
+        if (atomic_load_explicit(&host->reaper_stop, memory_order_acquire)) break;
 
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t cur_ms = tr_host_now_ms();
-        bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
-        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
+        if (watch_clip) {
+            ts.tv_nsec += 350000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+        } else {
+            uint64_t cur_ms = tr_host_now_ms();
+            bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
+            ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
+        }
         pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
-        if (host->reaper_stop) break;
+        if (atomic_load_explicit(&host->reaper_stop, memory_order_acquire)) break;
         pthread_mutex_unlock(&host->reaper_mu);
 
         tr_host_reap_stale_sessions(host);
         cleanup_idle_virtual_display(host);
+        pthread_mutex_lock(&host->mu);
+        any_connected = host_any_session_connected_locked(host);
+        pthread_mutex_unlock(&host->mu);
+        poll_x11_clipboard_watch(host, &clip_watch, &next_clip_open_retry_ms, any_connected);
         uint64_t now = tr_host_now_ms();
         bool periodic_check = (now >= last_ts_check_ms && (now - last_ts_check_ms) >= 30000ULL);
         if (ts_needs_recovery || periodic_check) {
@@ -466,6 +640,7 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_lock(&host->reaper_mu);
     }
     pthread_mutex_unlock(&host->reaper_mu);
+    if (clip_watch) tr_clip_x11_watch_close(clip_watch);
     return NULL;
 }
 
@@ -514,7 +689,11 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     pthread_mutex_init(&host->direct_ctrl_mu, NULL);
     pthread_mutex_init(&host->vdisp_mu, NULL);
     pthread_mutex_init(&host->sleep_inhibit_mu, NULL);
+    pthread_mutex_init(&host->clip_watch_mu, NULL);
     pthread_mutex_init(&host->reaper_mu, NULL);
+    atomic_init(&host->reaper_started, false);
+    atomic_init(&host->reaper_stop, false);
+    atomic_init(&host->update_stop, false);
     pthread_condattr_t cv_attr;
     pthread_condattr_init(&cv_attr);
     pthread_condattr_setclock(&cv_attr, CLOCK_MONOTONIC);
@@ -627,10 +806,10 @@ int tr_host_start(tr_host_t *host) {
         pthread_mutex_unlock(&host->mu);
     }
 
-    host->reaper_stop = false;
+    atomic_store_explicit(&host->reaper_stop, false, memory_order_release);
     atomic_store(&host->update_stop, false);
     if (pthread_create(&host->reaper_thread, NULL, reaper_thread_main, host) == 0) {
-        host->reaper_started = true;
+        atomic_store_explicit(&host->reaper_started, true, memory_order_release);
     }
 
     char note[384];
@@ -645,13 +824,13 @@ void tr_host_stop(tr_host_t *host) {
     pthread_mutex_lock(&host->mu);
     host->stopping = true;
     pthread_mutex_unlock(&host->mu);
-    if (host->reaper_started) {
+    if (atomic_load_explicit(&host->reaper_started, memory_order_acquire)) {
         pthread_mutex_lock(&host->reaper_mu);
-        host->reaper_stop = true;
+        atomic_store_explicit(&host->reaper_stop, true, memory_order_release);
         pthread_cond_broadcast(&host->reaper_cv);
         pthread_mutex_unlock(&host->reaper_mu);
         pthread_join(host->reaper_thread, NULL);
-        host->reaper_started = false;
+        atomic_store_explicit(&host->reaper_started, false, memory_order_release);
     }
     /* Stop main control server before direct_http */
     if (host->http) {
@@ -705,6 +884,7 @@ void tr_host_destroy(tr_host_t *host) {
     if (host->transfer) tr_transfer_destroy(host->transfer);
     pthread_cond_destroy(&host->reaper_cv);
     pthread_mutex_destroy(&host->reaper_mu);
+    pthread_mutex_destroy(&host->clip_watch_mu);
     pthread_mutex_destroy(&host->sleep_inhibit_mu);
     pthread_mutex_destroy(&host->vdisp_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);

@@ -56,7 +56,8 @@ int tr_transfer_finish_upload(tr_transfer_t *t, tr_upload_handle_t *h);
 char *tr_transfer_clipboard_get_text(tr_transfer_t *t);
 int tr_transfer_clipboard_set_text(tr_transfer_t *t, const char *text, size_t len);
 int tr_transfer_clipboard_set_html(tr_transfer_t *t, const char *html, size_t html_len,
-                                   const char *fallback_text, size_t text_len);
+                                   const char *fallback_text, size_t text_len,
+                                   bool *wrote_html_out);
 int tr_transfer_clipboard_set_files(tr_transfer_t *t, const char *const *rel_paths, size_t count,
                                     char *err_out, size_t err_cap);
 

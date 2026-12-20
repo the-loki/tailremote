@@ -129,10 +129,13 @@ int tr_transfer_clipboard_set_text(tr_transfer_t *t, const char *text, size_t le
 }
 
 int tr_transfer_clipboard_set_html(tr_transfer_t *t, const char *html, size_t html_len,
-                                   const char *fallback_text, size_t text_len) {
+                                   const char *fallback_text, size_t text_len,
+                                   bool *wrote_html_out) {
     (void)t;
+    if (wrote_html_out) *wrote_html_out = false;
     if (!html) return -1;
     if (tr_clipboard_write("text/html", (const uint8_t *)html, html_len) == 0) {
+        if (wrote_html_out) *wrote_html_out = true;
         return 0;
     }
     if (fallback_text && text_len > 0) {

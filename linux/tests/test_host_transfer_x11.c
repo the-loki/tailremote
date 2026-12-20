@@ -44,6 +44,17 @@ typedef struct {
     int clip_calls;
     char clip_mime[64];
     char clip_data[256];
+    int clip_write_ret;
+
+    int note_calls;
+    bool note_is_rich;
+    char note_data[256];
+    size_t note_len;
+
+    int set_text_ret;
+    int set_html_ret;
+    bool set_html_wrote_html;
+    int set_files_ret;
 
     char input_disp[64];
     int move_calls;
@@ -66,6 +77,7 @@ static void reset_state(void) {
     g_st.backend = TR_BACKEND_X11;
     g_st.probe_rc = -1;
     g_st.can_paste_ret = true;
+    g_st.set_html_wrote_html = true;
     g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
 }
 
@@ -122,7 +134,21 @@ int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
     if (len >= sizeof(g_st.clip_data)) len = sizeof(g_st.clip_data) - 1;
     memcpy(g_st.clip_data, data, len);
     g_st.clip_data[len] = '\0';
-    return 0;
+    return g_st.clip_write_ret;
+}
+
+void tr_host_note_clipboard_write(tr_host_t *host, const uint8_t *data, size_t len, bool is_rich) {
+    (void)host;
+    g_st.note_calls++;
+    g_st.note_is_rich = is_rich;
+    g_st.note_len = len;
+    if (data && len > 0) {
+        size_t cp = len < sizeof(g_st.note_data) - 1 ? len : sizeof(g_st.note_data) - 1;
+        memcpy(g_st.note_data, data, cp);
+        g_st.note_data[cp] = '\0';
+    } else {
+        g_st.note_data[0] = '\0';
+    }
 }
 
 void tr_input_set_output(tr_input_t *in, const char *display_id) {
@@ -164,15 +190,18 @@ bool tr_transfer_register_probed_folder(tr_transfer_t *t, const char *raw_path) 
 }
 char *tr_transfer_clipboard_get_text(tr_transfer_t *t) { (void)t; return NULL; }
 int tr_transfer_clipboard_set_text(tr_transfer_t *t, const char *text, size_t len) {
-    (void)t; (void)text; (void)len; return -1;
+    (void)t; (void)text; (void)len; return g_st.set_text_ret;
 }
 int tr_transfer_clipboard_set_html(tr_transfer_t *t, const char *html, size_t html_len,
-                                   const char *fallback_text, size_t text_len) {
-    (void)t; (void)html; (void)html_len; (void)fallback_text; (void)text_len; return -1;
+                                   const char *fallback_text, size_t text_len,
+                                   bool *wrote_html_out) {
+    (void)t; (void)html; (void)html_len; (void)fallback_text; (void)text_len;
+    if (wrote_html_out) *wrote_html_out = (g_st.set_html_ret == 0 && g_st.set_html_wrote_html);
+    return g_st.set_html_ret;
 }
 int tr_transfer_clipboard_set_files(tr_transfer_t *t, const char *const *rel_paths, size_t count,
                                     char *err_out, size_t err_cap) {
-    (void)t; (void)rel_paths; (void)count; (void)err_out; (void)err_cap; return -1;
+    (void)t; (void)rel_paths; (void)count; (void)err_out; (void)err_cap; return g_st.set_files_ret;
 }
 int tr_transfer_move_staged_to_downloads(tr_transfer_t *t, const char *const *rel_paths, size_t count) {
     (void)t; (void)rel_paths; (void)count; return 0;
@@ -254,6 +283,21 @@ static void invoke_paste_untracked(const char *display) {
     memset(&host, 0, sizeof(host));
     host.input = (tr_input_t *)(uintptr_t)0x1;
     tr_host_handle_clipboard(&host, NULL, &req);
+}
+
+static void invoke_clipboard_json(const char *json_body) {
+    char *copy = strdup(json_body);
+    tailhttp_req_t req;
+    memset(&req, 0, sizeof(req));
+    strcpy(req.method, "POST");
+    req.body = copy;
+    req.body_len = strlen(copy);
+
+    tr_host_t host;
+    memset(&host, 0, sizeof(host));
+    host.input = (tr_input_t *)(uintptr_t)0x1;
+    tr_host_handle_clipboard(&host, NULL, &req);
+    free(copy);
 }
 
 static void assert_ctrl_v_sequence(void) {
@@ -430,7 +474,73 @@ int main(void) {
     CHECK(strcmp(g_st.can_paste_disp, "SCREEN-0") == 0);
     CHECK(g_st.clip_calls == 1);
     CHECK(g_st.move_calls == 1);
+    CHECK(g_st.note_calls == 1 && g_st.note_is_rich);
     assert_ctrl_v_sequence();
+
+    /* 11. POST /api/clipboard text success -> note_write(text, is_rich=false) */
+    reset_state();
+    invoke_clipboard_json("{\"text\":\"hello\\n世界\"}");
+    CHECK(g_st.resp_status == 200);
+    CHECK(g_st.note_calls == 1 && !g_st.note_is_rich);
+    CHECK(strcmp(g_st.note_data, "hello\n世界") == 0);
+
+    /* 12. POST /api/clipboard text failure -> note_write NOT called */
+    reset_state();
+    g_st.set_text_ret = -1;
+    invoke_clipboard_json("{\"text\":\"fail\"}");
+    CHECK(g_st.resp_status == 400);
+    CHECK(g_st.note_calls == 0);
+
+    /* 13. POST /api/clipboard html success -> note_write(is_rich=true) */
+    reset_state();
+    invoke_clipboard_json("{\"html\":\"<b>hi</b>\",\"text\":\"hi\"}");
+    CHECK(g_st.resp_status == 200);
+    CHECK(g_st.note_calls == 1 && g_st.note_is_rich);
+
+    /* 13b. POST /api/clipboard html fallback to plain text -> note_write(fallback_text, is_rich=false) */
+    reset_state();
+    g_st.set_html_wrote_html = false;
+    invoke_clipboard_json("{\"html\":\"<b>hi</b>\",\"text\":\"plain fallback\"}");
+    CHECK(g_st.resp_status == 200);
+    CHECK(g_st.note_calls == 1 && !g_st.note_is_rich);
+    CHECK(strcmp(g_st.note_data, "plain fallback") == 0);
+    CHECK(g_st.note_len == strlen("plain fallback"));
+
+    /* 14. POST /api/clipboard html failure -> note_write NOT called */
+    reset_state();
+    g_st.set_html_ret = -1;
+    invoke_clipboard_json("{\"html\":\"<b>hi</b>\",\"text\":\"hi\"}");
+    CHECK(g_st.resp_status == 400);
+    CHECK(g_st.note_calls == 0);
+
+    /* 15. POST /api/clipboard files (non-paste) success -> note_write(is_rich=true) */
+    reset_state();
+    invoke_clipboard_json("{\"files\":[\"demo.txt\"]}");
+    CHECK(g_st.resp_status == 200);
+    CHECK(g_st.note_calls == 1 && g_st.note_is_rich);
+
+    /* 16. POST /api/clipboard files (non-paste) failure -> note_write NOT called */
+    reset_state();
+    g_st.set_files_ret = -1;
+    invoke_clipboard_json("{\"files\":[\"demo.txt\"]}");
+    CHECK(g_st.resp_status == 400);
+    CHECK(g_st.note_calls == 0);
+
+    /* 17. POST /api/clipboard files (paste fallback) failure -> note_write NOT called */
+    reset_state();
+    g_st.clip_write_ret = -1;
+    g_st.resolve_rc = -1;
+    invoke_paste_tracked("HDMI-1");
+    CHECK(g_st.resp_status == 400);
+    CHECK(g_st.note_calls == 0);
+
+    /* 18. POST /api/clipboard files (paste DnD OK) -> note_write NOT called */
+    reset_state();
+    g_st.resolve_rc = 0;
+    g_st.dnd_rc = TR_WL_DND_OK;
+    invoke_paste_tracked("HDMI-1");
+    CHECK(g_st.resp_status == 200);
+    CHECK(g_st.note_calls == 0);
 
     printf("test_host_transfer_x11: PASS\n");
     return 0;

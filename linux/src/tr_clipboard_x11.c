@@ -28,10 +28,78 @@ enum {
     TR_CLIP_X11_TIMEOUT_MS      = 1500,
     TR_CLIP_X11_SEL_TIMEOUT_MS  = 2000,
     TR_CLIP_X11_INCR_TIMEOUT_MS = 5000,
+    TR_CLIP_WATCH_TIMEOUT_MS    = 500,
+    TR_CLIP_WATCH_INCR_MS       = 1000,
+    TR_CLIP_WATCH_INLINE_MAX    = 65536,
+    TR_CLIP_WATCH_SUPPRESS_MS   = 5000,
+    TR_CLIP_WATCH_RECONNECT_MS  = 1000,
+    TR_CLIP_WATCH_PROP_COUNT    = 16,
+    TR_CLIP_WATCH_MAX_RETRIES   = 2,
     TR_CLIP_X11_MAX_BYTES       = 16 * 1024 * 1024, /* 16 MiB cap */
     TR_CLIP_X11_MAX_ATOMS       = 4096,
     TR_CLIP_X11_ATOM_TYPE       = 4, /* XA_ATOM */
+    TR_CLIP_X11_INTEGER_TYPE    = 19, /* XA_INTEGER */
 };
+
+static void secure_zero(void *ptr, size_t len) {
+    if (ptr && len > 0) {
+        explicit_bzero(ptr, len);
+    }
+}
+
+uint64_t tr_clipboard_x11_text_hash(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!data) {
+        return h;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool is_valid_utf8_no_nul(const uint8_t *s, size_t len) {
+    if (!s || len == 0) {
+        return false;
+    }
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b0 = s[i];
+        if (b0 == 0x00u) {
+            return false;
+        }
+        if (b0 < 0x80u) {
+            ++i;
+            continue;
+        }
+        if ((b0 & 0xE0u) == 0xC0u) {
+            if (b0 < 0xC2u || i + 1u >= len) return false;
+            if ((s[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (i + 2u >= len) return false;
+            const uint8_t b1 = s[i + 1u];
+            const uint8_t b2 = s[i + 2u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xE0u && b1 < 0xA0u) return false; /* overlong */
+            if (b0 == 0xEDu && b1 >= 0xA0u) return false; /* surrogate */
+            i += 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (b0 > 0xF4u || i + 3u >= len) return false;
+            const uint8_t b1 = s[i + 1u];
+            const uint8_t b2 = s[i + 2u];
+            const uint8_t b3 = s[i + 3u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xF0u && b1 < 0x90u) return false; /* overlong */
+            if (b0 == 0xF4u && b1 >= 0x90u) return false; /* > U+10FFFF */
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
 
 static bool is_ascii_ws(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
@@ -204,18 +272,36 @@ static void write_normalized_mime(char *mime_out, size_t mime_cap, const char *r
     }
 }
 
-static bool wait_for_x11_event(const tr_x11_libs_t *libs, Display *dpy, int64_t deadline_ms) {
+static void drain_pending_events(const tr_x11_libs_t *libs, Display *dpy) {
+    while (libs->XPending(dpy) > 0) {
+        XEvent ev;
+        libs->XNextEvent(dpy, &ev);
+    }
+}
+
+static bool wait_for_x11_event(const tr_x11_libs_t *libs, Display *dpy,
+                               int64_t deadline_ms, const atomic_bool *stop_flag) {
+    if (stop_flag && atomic_load(stop_flag)) {
+        return false;
+    }
     if (libs->XPending(dpy) > 0) {
         return true;
     }
     const int fd = libs->XConnectionNumber(dpy);
     for (;;) {
+        if (stop_flag && atomic_load(stop_flag)) {
+            return false;
+        }
         const int64_t rem = deadline_ms - tr_proc_monotonic_ms();
         if (rem <= 0) {
             return false;
         }
+        int wait_ms = rem > INT_MAX ? INT_MAX : (int)rem;
+        if (stop_flag && wait_ms > 50) {
+            wait_ms = 50;
+        }
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        const int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+        const int pr = poll(&pfd, 1, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -223,6 +309,9 @@ static bool wait_for_x11_event(const tr_x11_libs_t *libs, Display *dpy, int64_t 
             return false;
         }
         if (pr == 0) {
+            if (stop_flag) {
+                continue;
+            }
             return false;
         }
         if (libs->XPending(dpy) > 0) {
@@ -236,12 +325,18 @@ static bool wait_for_x11_event(const tr_x11_libs_t *libs, Display *dpy, int64_t 
 
 static bool request_selection_and_wait(const tr_x11_libs_t *libs, Display *dpy,
                                        Window req, Atom sel, Atom target, Atom prop,
-                                       int64_t deadline_ms) {
+                                       int64_t deadline_ms, const atomic_bool *stop_flag,
+                                       bool *out_need_recreate) {
+    if (out_need_recreate) *out_need_recreate = false;
+    if (stop_flag && atomic_load(stop_flag)) {
+        return false;
+    }
+    drain_pending_events(libs, dpy);
     (void)libs->XDeleteProperty(dpy, req, prop);
     (void)libs->XConvertSelection(dpy, sel, target, prop, req, TR_X11_CURRENT_TIME);
     (void)libs->XFlush(dpy);
 
-    while (wait_for_x11_event(libs, dpy, deadline_ms)) {
+    while (wait_for_x11_event(libs, dpy, deadline_ms, stop_flag)) {
         XEvent ev;
         libs->XNextEvent(dpy, &ev);
         if (ev.type == TR_X11_SELECTION_NOTIFY &&
@@ -251,6 +346,7 @@ static bool request_selection_and_wait(const tr_x11_libs_t *libs, Display *dpy,
             return ev.xselection.property == prop;
         }
     }
+    if (out_need_recreate) *out_need_recreate = true;
     return false;
 }
 
@@ -327,9 +423,7 @@ static void zero_and_xfree(const tr_x11_libs_t *libs, void *ptr, size_t len) {
     if (!ptr) {
         return;
     }
-    if (len > 0) {
-        memset(ptr, 0, len);
-    }
+    secure_zero(ptr, len);
     libs->XFree(ptr);
 }
 
@@ -337,15 +431,22 @@ static bool query_targets_and_select(const tr_x11_libs_t *libs, Display *dpy,
                                      Window req, Atom clipboard, Atom targets_atom,
                                      Atom incr_atom, Atom prop,
                                      const char *hint, bool text_only,
+                                     bool include_rich_targets,
                                      bool privacy_check_only,
                                      Atom *out_target_atom,
                                      char *out_target_name, size_t out_name_cap,
+                                     bool *out_blocked,
+                                     bool *out_need_recreate,
+                                     const atomic_bool *stop_flag,
                                      int timeout_ms) {
     if (out_target_atom) *out_target_atom = TR_X11_NONE;
     if (out_target_name && out_name_cap > 0) out_target_name[0] = '\0';
+    if (out_blocked) *out_blocked = false;
+    if (out_need_recreate) *out_need_recreate = false;
 
     const int64_t deadline = tr_proc_monotonic_ms() + timeout_ms;
-    if (!request_selection_and_wait(libs, dpy, req, clipboard, targets_atom, prop, deadline)) {
+    if (!request_selection_and_wait(libs, dpy, req, clipboard, targets_atom, prop,
+                                    deadline, stop_flag, out_need_recreate)) {
         return false;
     }
 
@@ -375,7 +476,8 @@ static bool query_targets_and_select(const tr_x11_libs_t *libs, Display *dpy,
     bool ok = true;
 
     for (unsigned long i = 0; i < nitems; ++i) {
-        if (tr_proc_monotonic_ms() >= deadline) {
+        if ((stop_flag && atomic_load(stop_flag)) || tr_proc_monotonic_ms() >= deadline) {
+            if (out_need_recreate) *out_need_recreate = true;
             ok = false;
             break;
         }
@@ -391,6 +493,7 @@ static bool query_targets_and_select(const tr_x11_libs_t *libs, Display *dpy,
         }
         const size_t name_len = strlen(name);
         if (mime_line_matches(name, name_len, "x-kde-passwordManagerHint", true)) {
+            if (out_blocked) *out_blocked = true;
             libs->XFree(name);
             ok = false;
             break;
@@ -410,6 +513,12 @@ static bool query_targets_and_select(const tr_x11_libs_t *libs, Display *dpy,
                 rank = 4;
             } else if (!text_only && mime_line_matches(name, name_len, "image/png", false)) {
                 rank = 5;
+            } else if (!text_only && include_rich_targets &&
+                       mime_line_matches(name, name_len, "text/html", false)) {
+                rank = 6;
+            } else if (!text_only && include_rich_targets &&
+                       mime_line_matches(name, name_len, "text/uri-list", false)) {
+                rank = 7;
             }
             if (rank < best_rank && name_len < sizeof(best_name)) {
                 best_rank = rank;
@@ -437,11 +546,47 @@ static bool query_targets_and_select(const tr_x11_libs_t *libs, Display *dpy,
     return true;
 }
 
+static bool query_selection_timestamp(const tr_x11_libs_t *libs, Display *dpy,
+                                      Window req, Atom clipboard, Atom timestamp_atom,
+                                      Atom incr_atom, Atom prop, Time *out_ts,
+                                      bool *out_need_recreate,
+                                      const atomic_bool *stop_flag,
+                                      int timeout_ms) {
+    if (out_ts) *out_ts = 0;
+    if (out_need_recreate) *out_need_recreate = false;
+    const int64_t deadline = tr_proc_monotonic_ms() + timeout_ms;
+    if (!request_selection_and_wait(libs, dpy, req, clipboard, timestamp_atom, prop,
+                                    deadline, stop_flag, out_need_recreate)) {
+        return false;
+    }
+    Atom actual_type = TR_X11_NONE;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned char *raw = NULL;
+    size_t nbytes = 0;
+    bool is_incr = false;
+    if (!read_property_bounded(libs, dpy, req, prop, incr_atom, sizeof(unsigned long), true,
+                               &actual_type, &actual_format, &nitems,
+                               &raw, &nbytes, &is_incr)) {
+        return false;
+    }
+    bool ok = !is_incr && actual_format == 32 && nitems == 1 && raw != NULL &&
+              (actual_type == (Atom)TR_CLIP_X11_INTEGER_TYPE || actual_type == timestamp_atom);
+    if (ok && out_ts) {
+        *out_ts = (Time)(*(const unsigned long *)raw);
+    }
+    if (raw) libs->XFree(raw);
+    return ok;
+}
+
 static bool read_incr_payload(const tr_x11_libs_t *libs, Display *dpy,
                               Window req, Atom prop, Atom incr_atom,
+                              int timeout_ms, const atomic_bool *stop_flag,
+                              bool *out_need_recreate,
                               uint8_t **out_buf, size_t *out_len) {
     *out_buf = NULL;
     *out_len = 0;
+    if (out_need_recreate) *out_need_recreate = false;
 
     size_t cap = 4096u;
     size_t total = 0u;
@@ -454,10 +599,10 @@ static bool read_incr_payload(const tr_x11_libs_t *libs, Display *dpy,
      * so do not delete again here (a second delete could wipe chunk 1 if the owner raced ahead). */
     (void)libs->XFlush(dpy);
 
-    const int64_t deadline = tr_proc_monotonic_ms() + TR_CLIP_X11_INCR_TIMEOUT_MS;
+    const int64_t deadline = tr_proc_monotonic_ms() + timeout_ms;
     bool ok = false;
 
-    while (wait_for_x11_event(libs, dpy, deadline)) {
+    while (wait_for_x11_event(libs, dpy, deadline, stop_flag)) {
         XEvent ev;
         libs->XNextEvent(dpy, &ev);
         if (ev.type != TR_X11_PROPERTY_NOTIFY ||
@@ -512,11 +657,17 @@ static bool read_incr_payload(const tr_x11_libs_t *libs, Display *dpy,
                 }
                 ncap *= 2u;
             }
-            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+            /* Allocate + copy + explicit_bzero old buffer instead of realloc so plaintext is never left behind. */
+            uint8_t *nb = (uint8_t *)malloc(ncap);
             if (!nb) {
                 zero_and_xfree(libs, chunk, chunk_len);
                 break;
             }
+            if (total > 0) {
+                memcpy(nb, buf, total);
+                secure_zero(buf, total);
+            }
+            free(buf);
             buf = nb;
             cap = ncap;
         }
@@ -526,15 +677,105 @@ static bool read_incr_payload(const tr_x11_libs_t *libs, Display *dpy,
     }
 
     if (!ok) {
-        if (total > 0) {
-            memset(buf, 0, total);
-        }
+        if (out_need_recreate) *out_need_recreate = true;
+        secure_zero(buf, total);
         free(buf);
         return false;
     }
     buf[total] = '\0';
     *out_buf = buf;
     *out_len = total;
+    return true;
+}
+
+static bool read_selection_payload_on_dpy(const tr_x11_libs_t *libs, Display *dpy,
+                                          Window req, Atom clipboard, Atom targets_atom,
+                                          Atom incr_atom, Atom prop, Atom post_prop,
+                                          Window owner_0, Atom target_atom, const char *chosen_name,
+                                          int sel_timeout_ms, int incr_timeout_ms,
+                                          int post_timeout_ms, const atomic_bool *stop_flag,
+                                          bool *out_blocked, bool *out_need_recreate,
+                                          uint8_t **out_payload, size_t *out_len) {
+    *out_payload = NULL;
+    *out_len = 0;
+    if (out_blocked) *out_blocked = false;
+    if (out_need_recreate) *out_need_recreate = false;
+
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+
+    /* Pre-read TOCTOU check: ensure selection owner has not changed. */
+    if (libs->XGetSelectionOwner(dpy, clipboard) != owner_0) {
+        return false;
+    }
+
+    const int64_t deadline = tr_proc_monotonic_ms() + sel_timeout_ms;
+    if (!request_selection_and_wait(libs, dpy, req, clipboard, target_atom, prop,
+                                    deadline, stop_flag, out_need_recreate)) {
+        return false;
+    }
+
+    Atom actual_type = TR_X11_NONE;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned char *raw = NULL;
+    size_t raw_len = 0;
+    bool is_incr = false;
+
+    if (!read_property_bounded(libs, dpy, req, prop, incr_atom, TR_CLIP_X11_MAX_BYTES, true,
+                               &actual_type, &actual_format, &nitems,
+                               &raw, &raw_len, &is_incr)) {
+        return false;
+    }
+
+    if (is_incr) {
+        if (!read_incr_payload(libs, dpy, req, prop, incr_atom, incr_timeout_ms,
+                               stop_flag, out_need_recreate, &payload, &payload_len)) {
+            return false;
+        }
+    } else {
+        if (actual_type == TR_X11_NONE || (raw_len > 0 && (actual_format != 8 || !raw))) {
+            zero_and_xfree(libs, raw, raw_len);
+            return false;
+        }
+        payload = (uint8_t *)malloc(raw_len + 1u);
+        if (!payload) {
+            zero_and_xfree(libs, raw, raw_len);
+            return false;
+        }
+        if (raw_len > 0) {
+            memcpy(payload, raw, raw_len);
+        }
+        payload[raw_len] = '\0';
+        payload_len = raw_len;
+        zero_and_xfree(libs, raw, raw_len);
+    }
+
+    /* Post-read TOCTOU & same-owner secret-swap check. */
+    if (libs->XGetSelectionOwner(dpy, clipboard) != owner_0 ||
+        !query_targets_and_select(libs, dpy, req, clipboard, targets_atom, incr_atom, post_prop,
+                                  NULL, false, false, true, NULL, NULL, 0,
+                                  out_blocked, out_need_recreate, stop_flag, post_timeout_ms) ||
+        libs->XGetSelectionOwner(dpy, clipboard) != owner_0) {
+        secure_zero(payload, payload_len);
+        free(payload);
+        return false;
+    }
+
+    if (strcasecmp(chosen_name, "STRING") == 0) {
+        size_t utf8_len = 0;
+        uint8_t *utf8 = tr_clipboard_latin1_to_utf8(payload, payload_len, &utf8_len);
+        secure_zero(payload, payload_len);
+        free(payload);
+        if (!utf8) {
+            return false;
+        }
+        payload = utf8;
+        payload_len = utf8_len;
+    }
+
+    *out_payload = payload;
+    *out_len = payload_len;
     return true;
 }
 
@@ -590,79 +831,17 @@ static int clipboard_x11_read_impl(char *mime_out, size_t mime_cap,
     char chosen_name[128] = {0};
 
     if (!query_targets_and_select(&libs, dpy, req, clipboard, targets_atom, incr_atom, prop,
-                                  hint, text_only, false, &target_atom,
-                                  chosen_name, sizeof(chosen_name),
+                                  hint, text_only, false, false, &target_atom,
+                                  chosen_name, sizeof(chosen_name), NULL, NULL, NULL,
                                   TR_CLIP_X11_SEL_TIMEOUT_MS)) {
         goto done;
     }
 
-    /* Pre-read TOCTOU check: ensure selection owner has not changed. */
-    if (libs.XGetSelectionOwner(dpy, clipboard) != owner_0) {
+    if (!read_selection_payload_on_dpy(&libs, dpy, req, clipboard, targets_atom, incr_atom, prop,
+                                       prop, owner_0, target_atom, chosen_name,
+                                       TR_CLIP_X11_SEL_TIMEOUT_MS, TR_CLIP_X11_INCR_TIMEOUT_MS, 1000,
+                                       NULL, NULL, NULL, &payload, &payload_len)) {
         goto done;
-    }
-
-    const int64_t deadline = tr_proc_monotonic_ms() + TR_CLIP_X11_SEL_TIMEOUT_MS;
-    if (!request_selection_and_wait(&libs, dpy, req, clipboard, target_atom, prop, deadline)) {
-        goto done;
-    }
-
-    Atom actual_type = TR_X11_NONE;
-    int actual_format = 0;
-    unsigned long nitems = 0;
-    unsigned char *raw = NULL;
-    size_t raw_len = 0;
-    bool is_incr = false;
-
-    if (!read_property_bounded(&libs, dpy, req, prop, incr_atom, TR_CLIP_X11_MAX_BYTES, true,
-                               &actual_type, &actual_format, &nitems,
-                               &raw, &raw_len, &is_incr)) {
-        goto done;
-    }
-
-    if (is_incr) {
-        if (!read_incr_payload(&libs, dpy, req, prop, incr_atom, &payload, &payload_len)) {
-            goto done;
-        }
-    } else {
-        if (actual_type == TR_X11_NONE || (raw_len > 0 && (actual_format != 8 || !raw))) {
-            zero_and_xfree(&libs, raw, raw_len);
-            goto done;
-        }
-        payload = (uint8_t *)malloc(raw_len + 1u);
-        if (!payload) {
-            zero_and_xfree(&libs, raw, raw_len);
-            goto done;
-        }
-        if (raw_len > 0) {
-            memcpy(payload, raw, raw_len);
-        }
-        payload[raw_len] = '\0';
-        payload_len = raw_len;
-        zero_and_xfree(&libs, raw, raw_len);
-    }
-
-    /* Post-read TOCTOU & same-owner secret-swap check. */
-    if (libs.XGetSelectionOwner(dpy, clipboard) != owner_0 ||
-        !query_targets_and_select(&libs, dpy, req, clipboard, targets_atom, incr_atom, prop,
-                                  NULL, false, true, NULL, NULL, 0, 1000) ||
-        libs.XGetSelectionOwner(dpy, clipboard) != owner_0) {
-        goto done;
-    }
-
-    if (strcasecmp(chosen_name, "STRING") == 0) {
-        size_t utf8_len = 0;
-        uint8_t *utf8 = tr_clipboard_latin1_to_utf8(payload, payload_len, &utf8_len);
-        if (payload_len > 0) {
-            memset(payload, 0, payload_len);
-        }
-        free(payload);
-        payload = NULL;
-        payload_len = 0;
-        if (!utf8) {
-            goto done;
-        }
-        payload = utf8;
-        payload_len = utf8_len;
     }
 
     write_normalized_mime(mime_out, mime_cap, chosen_name);
@@ -674,9 +853,7 @@ static int clipboard_x11_read_impl(char *mime_out, size_t mime_cap,
 
 done:
     if (payload) {
-        if (payload_len > 0) {
-            memset(payload, 0, payload_len);
-        }
+        secure_zero(payload, payload_len);
         free(payload);
     }
     if (req != TR_X11_NONE) {
@@ -693,6 +870,458 @@ int tr_clipboard_x11_read(char *mime_out, size_t mime_cap, uint8_t **data_out, s
 
 int tr_clipboard_x11_read_text(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out) {
     return clipboard_x11_read_impl(mime_out, mime_cap, data_out, len_out, true);
+}
+
+typedef struct {
+    bool in_use;
+    bool is_rich;
+    uint64_t hash;
+    size_t len;
+    int64_t deadline_ms;
+} tr_clip_suppress_slot_t;
+
+struct tr_clip_x11_watch {
+    tr_x11_libs_t libs;
+    bool libs_loaded;
+    Display *dpy;
+    Window req;
+    Atom clipboard;
+    Atom targets_atom;
+    Atom timestamp_atom;
+    Atom incr_atom;
+    Atom props[TR_CLIP_WATCH_PROP_COUNT];
+    unsigned prop_idx;
+    int64_t last_reconnect_ms;
+
+    bool has_baseline;
+    Window last_owner;
+    bool has_last_ts;
+    Time last_ts;
+    bool has_last_sig;
+    bool last_was_rich;
+    uint64_t last_hash;
+    size_t last_len;
+
+    Window retry_owner;
+    bool retry_has_ts;
+    Time retry_ts;
+    int retry_count;
+
+    tr_clip_suppress_slot_t suppress[TR_CLIP_SUPPRESS_MAX];
+};
+
+static Atom watch_next_prop(tr_clip_x11_watch_t *w) {
+    return w->props[w->prop_idx++ % TR_CLIP_WATCH_PROP_COUNT];
+}
+
+static bool watch_recreate_requestor(tr_clip_x11_watch_t *w) {
+    if (!w || !w->dpy) {
+        return false;
+    }
+    if (w->req != TR_X11_NONE) {
+        (void)w->libs.XDestroyWindow(w->dpy, w->req);
+        w->req = TR_X11_NONE;
+    }
+    drain_pending_events(&w->libs, w->dpy);
+    const Window root = w->libs.XRootWindow(w->dpy, w->libs.XDefaultScreen(w->dpy));
+    const Window req = w->libs.XCreateSimpleWindow(w->dpy, root, -10, -10, 1u, 1u, 0u, 0UL, 0UL);
+    if (req == TR_X11_NONE) {
+        return false;
+    }
+    (void)w->libs.XSelectInput(w->dpy, req, TR_X11_PROPERTY_CHANGE_MASK);
+    (void)w->libs.XFlush(w->dpy);
+    w->req = req;
+    return true;
+}
+
+static void watch_prune_suppress(tr_clip_x11_watch_t *w, int64_t now) {
+    for (int i = 0; i < TR_CLIP_SUPPRESS_MAX; ++i) {
+        if (w->suppress[i].in_use && now > w->suppress[i].deadline_ms) {
+            w->suppress[i].in_use = false;
+        }
+    }
+}
+
+static bool watch_consume_suppress(tr_clip_x11_watch_t *w, int64_t now,
+                                   uint64_t hash, size_t len, bool is_rich) {
+    watch_prune_suppress(w, now);
+    for (int i = 0; i < TR_CLIP_SUPPRESS_MAX; ++i) {
+        tr_clip_suppress_slot_t *s = &w->suppress[i];
+        if (!s->in_use || s->is_rich != is_rich) {
+            continue;
+        }
+        if (is_rich || (s->len == len && s->hash == hash)) {
+            s->in_use = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void watch_disconnect(tr_clip_x11_watch_t *w) {
+    if (w->dpy) {
+        if (w->req != TR_X11_NONE) {
+            (void)w->libs.XDestroyWindow(w->dpy, w->req);
+            w->req = TR_X11_NONE;
+        }
+        (void)w->libs.XCloseDisplay(w->dpy);
+        w->dpy = NULL;
+    }
+    w->clipboard = TR_X11_NONE;
+    w->targets_atom = TR_X11_NONE;
+    w->timestamp_atom = TR_X11_NONE;
+    w->incr_atom = TR_X11_NONE;
+    memset(w->props, 0, sizeof(w->props));
+    w->has_baseline = false;
+    w->last_owner = TR_X11_NONE;
+    w->has_last_ts = false;
+    w->last_ts = 0;
+    w->has_last_sig = false;
+    w->last_was_rich = false;
+    w->retry_owner = TR_X11_NONE;
+    w->retry_has_ts = false;
+    w->retry_ts = 0;
+    w->retry_count = 0;
+}
+
+static bool watch_ensure_connected(tr_clip_x11_watch_t *w) {
+    if (w->dpy) {
+        struct pollfd pfd = {
+            .fd = w->libs.XConnectionNumber(w->dpy),
+            .events = 0,
+            .revents = 0,
+        };
+        if (poll(&pfd, 1, 0) >= 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            watch_disconnect(w);
+        } else if (w->req != TR_X11_NONE || watch_recreate_requestor(w)) {
+            return true;
+        } else {
+            watch_disconnect(w);
+        }
+    }
+    const int64_t now = tr_proc_monotonic_ms();
+    if (w->last_reconnect_ms != 0 && now - w->last_reconnect_ms < TR_CLIP_WATCH_RECONNECT_MS) {
+        return false;
+    }
+    w->last_reconnect_ms = now;
+    Display *dpy = w->libs.XOpenDisplay(NULL);
+    if (!dpy) {
+        return false;
+    }
+    const Atom clipboard = w->libs.XInternAtom(dpy, "CLIPBOARD", 0);
+    const Atom targets_atom = w->libs.XInternAtom(dpy, "TARGETS", 0);
+    const Atom timestamp_atom = w->libs.XInternAtom(dpy, "TIMESTAMP", 0);
+    const Atom incr_atom = w->libs.XInternAtom(dpy, "INCR", 0);
+    bool props_ok = true;
+    Atom props[TR_CLIP_WATCH_PROP_COUNT];
+    for (int i = 0; i < TR_CLIP_WATCH_PROP_COUNT; ++i) {
+        char pname[48];
+        snprintf(pname, sizeof(pname), "_TAILREMOTE_CLIP_WATCH_%d", i);
+        props[i] = w->libs.XInternAtom(dpy, pname, 0);
+        if (props[i] == TR_X11_NONE) {
+            props_ok = false;
+            break;
+        }
+    }
+    const Window root = w->libs.XRootWindow(dpy, w->libs.XDefaultScreen(dpy));
+    const Window req = w->libs.XCreateSimpleWindow(dpy, root, -10, -10, 1u, 1u, 0u, 0UL, 0UL);
+    if (!props_ok || clipboard == TR_X11_NONE || targets_atom == TR_X11_NONE ||
+        timestamp_atom == TR_X11_NONE || incr_atom == TR_X11_NONE || req == TR_X11_NONE) {
+        if (req != TR_X11_NONE) (void)w->libs.XDestroyWindow(dpy, req);
+        (void)w->libs.XCloseDisplay(dpy);
+        return false;
+    }
+    (void)w->libs.XSelectInput(dpy, req, TR_X11_PROPERTY_CHANGE_MASK);
+    w->dpy = dpy;
+    w->req = req;
+    w->clipboard = clipboard;
+    w->targets_atom = targets_atom;
+    w->timestamp_atom = timestamp_atom;
+    w->incr_atom = incr_atom;
+    memcpy(w->props, props, sizeof(props));
+    w->prop_idx = 0;
+    w->has_baseline = false;
+    return true;
+}
+
+tr_clip_x11_watch_t *tr_clip_x11_watch_open(void) {
+    tr_clip_x11_watch_t *w = (tr_clip_x11_watch_t *)calloc(1, sizeof(*w));
+    if (!w) {
+        return NULL;
+    }
+    if (!tr_x11_load(&w->libs)) {
+        free(w);
+        return NULL;
+    }
+    w->libs_loaded = true;
+    tr_x11_install_error_handler(&w->libs);
+    (void)watch_ensure_connected(w);
+    return w;
+}
+
+void tr_clip_x11_watch_close(tr_clip_x11_watch_t *w) {
+    if (!w) {
+        return;
+    }
+    watch_disconnect(w);
+    if (w->libs_loaded) {
+        tr_x11_unload(&w->libs);
+        w->libs_loaded = false;
+    }
+    secure_zero(w->suppress, sizeof(w->suppress));
+    free(w);
+}
+
+void tr_clip_x11_watch_note_written(tr_clip_x11_watch_t *w,
+                                    uint64_t hash, size_t len, bool is_rich) {
+    if (!w || (!is_rich && len == 0)) {
+        return;
+    }
+    const int64_t now = tr_proc_monotonic_ms();
+    watch_prune_suppress(w, now);
+
+    int slot_idx = -1;
+    int64_t oldest_dl = INT64_MAX;
+    int oldest_idx = 0;
+    for (int i = 0; i < TR_CLIP_SUPPRESS_MAX; ++i) {
+        if (!w->suppress[i].in_use) {
+            slot_idx = i;
+            break;
+        }
+        if (w->suppress[i].deadline_ms < oldest_dl) {
+            oldest_dl = w->suppress[i].deadline_ms;
+            oldest_idx = i;
+        }
+    }
+    if (slot_idx < 0) {
+        slot_idx = oldest_idx;
+    }
+    w->suppress[slot_idx].in_use = true;
+    w->suppress[slot_idx].is_rich = is_rich;
+    w->suppress[slot_idx].hash = is_rich ? 0u : hash;
+    w->suppress[slot_idx].len = is_rich ? 0u : len;
+    w->suppress[slot_idx].deadline_ms = now + TR_CLIP_WATCH_SUPPRESS_MS;
+}
+
+static void watch_commit_state(tr_clip_x11_watch_t *w, Window owner, bool has_ts, Time ts) {
+    w->last_owner = owner;
+    w->has_last_ts = has_ts;
+    w->last_ts = has_ts ? ts : 0;
+    w->retry_owner = TR_X11_NONE;
+    w->retry_has_ts = false;
+    w->retry_ts = 0;
+    w->retry_count = 0;
+}
+
+static void watch_record_transient_failure(tr_clip_x11_watch_t *w, Window owner,
+                                           bool has_ts, Time ts) {
+    if (w->retry_owner == owner && w->retry_has_ts == has_ts &&
+        (!has_ts || w->retry_ts == ts)) {
+        w->retry_count++;
+    } else {
+        w->retry_owner = owner;
+        w->retry_has_ts = has_ts;
+        w->retry_ts = has_ts ? ts : 0;
+        w->retry_count = 1;
+    }
+    if (w->retry_count > TR_CLIP_WATCH_MAX_RETRIES) {
+        watch_commit_state(w, owner, has_ts, ts);
+    }
+}
+
+tr_clip_evt_kind_t tr_clip_x11_watch_poll(tr_clip_x11_watch_t *w,
+                                          uint8_t **text_out, size_t *text_len_out,
+                                          bool *fetch_only_out,
+                                          const atomic_bool *stop_flag) {
+    if (text_out) *text_out = NULL;
+    if (text_len_out) *text_len_out = 0;
+    if (fetch_only_out) *fetch_only_out = false;
+    if (!w || (stop_flag && atomic_load(stop_flag)) || !watch_ensure_connected(w)) {
+        return TR_CLIP_EVT_NONE;
+    }
+
+    const int64_t now = tr_proc_monotonic_ms();
+    watch_prune_suppress(w, now);
+
+    const Window owner = w->libs.XGetSelectionOwner(w->dpy, w->clipboard);
+    if (!w->has_baseline) {
+        w->has_baseline = true;
+        watch_commit_state(w, owner, false, 0);
+        w->has_last_sig = false;
+        w->last_was_rich = false;
+        if (owner != TR_X11_NONE) {
+            Time ts = 0;
+            bool need_recreate = false;
+            if (query_selection_timestamp(&w->libs, w->dpy, w->req, w->clipboard,
+                                          w->timestamp_atom, w->incr_atom, watch_next_prop(w),
+                                          &ts, &need_recreate, stop_flag, TR_CLIP_WATCH_TIMEOUT_MS)) {
+                w->has_last_ts = true;
+                w->last_ts = ts;
+            } else if (need_recreate && !watch_recreate_requestor(w)) {
+                watch_disconnect(w);
+            }
+        }
+        return TR_CLIP_EVT_NONE;
+    }
+
+    if (owner == TR_X11_NONE) {
+        watch_commit_state(w, TR_X11_NONE, false, 0);
+        w->has_last_sig = false;
+        w->last_was_rich = false;
+        return TR_CLIP_EVT_NONE;
+    }
+
+    bool cur_has_ts = false;
+    Time cur_ts = 0;
+    bool need_recreate = false;
+
+    if (owner == w->last_owner) {
+        if (!w->has_last_ts) {
+            /* shortcut: owners without ICCCM TIMESTAMP are not re-polled while ownership stays unchanged; upgrade to XFixesSelectSelectionInput for event-driven updates. */
+            return TR_CLIP_EVT_NONE;
+        }
+        if (!query_selection_timestamp(&w->libs, w->dpy, w->req, w->clipboard,
+                                       w->timestamp_atom, w->incr_atom, watch_next_prop(w),
+                                       &cur_ts, &need_recreate, stop_flag, TR_CLIP_WATCH_TIMEOUT_MS)) {
+            if (need_recreate && !watch_recreate_requestor(w)) {
+                watch_disconnect(w);
+            }
+            return TR_CLIP_EVT_NONE;
+        }
+        if (cur_ts == w->last_ts) {
+            return TR_CLIP_EVT_NONE;
+        }
+        cur_has_ts = true;
+    } else {
+        if (query_selection_timestamp(&w->libs, w->dpy, w->req, w->clipboard,
+                                      w->timestamp_atom, w->incr_atom, watch_next_prop(w),
+                                      &cur_ts, &need_recreate, stop_flag, TR_CLIP_WATCH_TIMEOUT_MS)) {
+            cur_has_ts = true;
+        } else if (need_recreate && !watch_recreate_requestor(w)) {
+            watch_disconnect(w);
+            return TR_CLIP_EVT_NONE;
+        }
+        if (stop_flag && atomic_load(stop_flag)) {
+            return TR_CLIP_EVT_NONE;
+        }
+    }
+
+    Atom target_atom = TR_X11_NONE;
+    char chosen_name[128] = {0};
+    bool blocked = false;
+    need_recreate = false;
+    if (!query_targets_and_select(&w->libs, w->dpy, w->req, w->clipboard,
+                                  w->targets_atom, w->incr_atom, watch_next_prop(w),
+                                  NULL, false, true, false,
+                                  &target_atom, chosen_name, sizeof(chosen_name),
+                                  &blocked, &need_recreate, stop_flag,
+                                  TR_CLIP_WATCH_TIMEOUT_MS)) {
+        if (need_recreate && !watch_recreate_requestor(w)) {
+            watch_disconnect(w);
+            return TR_CLIP_EVT_NONE;
+        }
+        if (stop_flag && atomic_load(stop_flag)) {
+            return TR_CLIP_EVT_NONE;
+        }
+        if (blocked) {
+            watch_commit_state(w, owner, cur_has_ts, cur_ts);
+            w->has_last_sig = false;
+            w->last_was_rich = false;
+        } else {
+            watch_record_transient_failure(w, owner, cur_has_ts, cur_ts);
+        }
+        return TR_CLIP_EVT_NONE;
+    }
+
+    if (!is_text_mime_name(chosen_name) ||
+        strcasecmp(chosen_name, "text/html") == 0 ||
+        strcasecmp(chosen_name, "text/uri-list") == 0) {
+        if (w->libs.XGetSelectionOwner(w->dpy, w->clipboard) != owner) {
+            watch_record_transient_failure(w, owner, cur_has_ts, cur_ts);
+            return TR_CLIP_EVT_NONE;
+        }
+        watch_commit_state(w, owner, cur_has_ts, cur_ts);
+        w->has_last_sig = false;
+        w->last_was_rich = true;
+        if (watch_consume_suppress(w, tr_proc_monotonic_ms(), 0u, 0u, true)) {
+            return TR_CLIP_EVT_NONE;
+        }
+        return TR_CLIP_EVT_RICH;
+    }
+
+    uint8_t *payload = NULL;
+    size_t payload_len = 0;
+    need_recreate = false;
+    const Atom data_prop = watch_next_prop(w);
+    const Atom post_prop = watch_next_prop(w);
+    if (!read_selection_payload_on_dpy(&w->libs, w->dpy, w->req, w->clipboard,
+                                       w->targets_atom, w->incr_atom, data_prop, post_prop,
+                                       owner, target_atom, chosen_name,
+                                       TR_CLIP_WATCH_TIMEOUT_MS, TR_CLIP_WATCH_INCR_MS,
+                                       TR_CLIP_WATCH_TIMEOUT_MS, stop_flag,
+                                       &blocked, &need_recreate, &payload, &payload_len)) {
+        if (need_recreate && !watch_recreate_requestor(w)) {
+            watch_disconnect(w);
+            return TR_CLIP_EVT_NONE;
+        }
+        if (stop_flag && atomic_load(stop_flag)) {
+            return TR_CLIP_EVT_NONE;
+        }
+        if (blocked) {
+            watch_commit_state(w, owner, cur_has_ts, cur_ts);
+            w->has_last_sig = false;
+            w->last_was_rich = false;
+        } else {
+            watch_record_transient_failure(w, owner, cur_has_ts, cur_ts);
+        }
+        return TR_CLIP_EVT_NONE;
+    }
+
+    watch_commit_state(w, owner, cur_has_ts, cur_ts);
+
+    if (payload_len == 0 || !is_valid_utf8_no_nul(payload, payload_len)) {
+        secure_zero(payload, payload_len);
+        free(payload);
+        return TR_CLIP_EVT_NONE;
+    }
+
+    const uint64_t hash = tr_clipboard_x11_text_hash(payload, payload_len);
+    if (watch_consume_suppress(w, tr_proc_monotonic_ms(), hash, payload_len, false)) {
+        w->has_last_sig = true;
+        w->last_was_rich = false;
+        w->last_hash = hash;
+        w->last_len = payload_len;
+        secure_zero(payload, payload_len);
+        free(payload);
+        return TR_CLIP_EVT_NONE;
+    }
+    if (w->has_last_sig && !w->last_was_rich &&
+        w->last_len == payload_len && w->last_hash == hash) {
+        secure_zero(payload, payload_len);
+        free(payload);
+        return TR_CLIP_EVT_NONE;
+    }
+
+    w->has_last_sig = true;
+    w->last_was_rich = false;
+    w->last_hash = hash;
+    w->last_len = payload_len;
+
+    if (payload_len > TR_CLIP_WATCH_INLINE_MAX) {
+        secure_zero(payload, payload_len);
+        free(payload);
+        if (fetch_only_out) *fetch_only_out = true;
+        return TR_CLIP_EVT_TEXT;
+    }
+
+    if (text_out && text_len_out) {
+        *text_out = payload;
+        *text_len_out = payload_len;
+    } else {
+        secure_zero(payload, payload_len);
+        free(payload);
+    }
+    return TR_CLIP_EVT_TEXT;
 }
 
 static void reap_child_with_timeout(pid_t pid, int timeout_ms, int *exit_code_out) {

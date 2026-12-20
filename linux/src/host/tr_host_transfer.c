@@ -119,7 +119,16 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
     if (tr_jv_is_str(jhtml)) {
         const char *h = tr_jv_str(jhtml, "");
         const char *t = tr_jv_str(jtext, "");
-        int rc = tr_transfer_clipboard_set_html(host->transfer, h, strlen(h), t, strlen(t));
+        size_t tlen = strlen(t);
+        bool wrote_html = false;
+        int rc = tr_transfer_clipboard_set_html(host->transfer, h, strlen(h), t, tlen, &wrote_html);
+        if (rc == 0) {
+            if (wrote_html) {
+                tr_host_note_clipboard_write(host, NULL, 0, true);
+            } else {
+                tr_host_note_clipboard_write(host, (const uint8_t *)t, tlen, false);
+            }
+        }
         tr_json_free(body);
         if (rc != 0) tailhttp_send_error(conn, 400, "Clipboard write failed.", NULL, false);
         else tailhttp_send_json(conn, 200, "{}", 2, NULL);
@@ -127,7 +136,11 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
     }
     if (tr_jv_is_str(jtext)) {
         const char *t = tr_jv_str(jtext, "");
-        int rc = tr_transfer_clipboard_set_text(host->transfer, t, strlen(t));
+        size_t tlen = strlen(t);
+        int rc = tr_transfer_clipboard_set_text(host->transfer, t, tlen);
+        if (rc == 0) {
+            tr_host_note_clipboard_write(host, (const uint8_t *)t, tlen, false);
+        }
         tr_json_free(body);
         if (rc != 0) tailhttp_send_error(conn, 400, "Clipboard write failed.", NULL, false);
         else tailhttp_send_json(conn, 200, "{}", 2, NULL);
@@ -252,6 +265,7 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                 tailhttp_send_error(conn, 400, "Clipboard write failed.", NULL, false);
                 return;
             }
+            tr_host_note_clipboard_write(host, NULL, 0, true);
             bool pasted = false;
             if (can_paste && host->input) {
                 tr_input_set_output(host->input, paste_disp);
@@ -275,6 +289,7 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
             tailhttp_send_error(conn, 400, err[0] ? err : "Clipboard write failed.", NULL, false);
             return;
         }
+        tr_host_note_clipboard_write(host, NULL, 0, true);
         tr_json_free(body);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);
         return;

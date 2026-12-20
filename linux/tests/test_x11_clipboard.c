@@ -260,7 +260,8 @@ static void test_write_xsel_argv_timeout_and_eintr(void) {
     FILE *tf = fopen(trace_path, "r");
     CHECK(tf != NULL);
     char trace[512] = {0};
-    (void)fread(trace, 1, sizeof(trace) - 1, tf);
+    size_t tn = fread(trace, 1, sizeof(trace) - 1, tf);
+    CHECK(!ferror(tf) && tn > 0);
     fclose(tf);
     CHECK(strstr(trace, "--output") == NULL);
 
@@ -407,6 +408,7 @@ enum {
     TEST_SELECTION_NOTIFY  = 31,
     TEST_PROPERTY_NOTIFY   = 28,
     TEST_XA_ATOM           = 4,
+    TEST_XA_INTEGER        = 19,
     TEST_XA_STRING         = 31,
 };
 
@@ -435,6 +437,7 @@ enum {
     OWNER_MODE_INCR_UTF8,
     OWNER_MODE_INCR_STALE_NOTIFY,
     OWNER_MODE_MANY_ATOMS,
+    OWNER_MODE_WATCH_DYNAMIC,
 };
 
 struct sel_fixture {
@@ -445,7 +448,10 @@ struct sel_fixture {
     Window win2;
     Atom clipboard;
     Atom targets;
+    Atom timestamp_atom;
     Atom utf8;
+    Atom html_atom;
+    Atom uri_atom;
     Atom string_atom;
     Atom png_atom;
     Atom hint_atom;
@@ -453,6 +459,23 @@ struct sel_fixture {
     int mode;
     const uint8_t *payload;
     size_t payload_len;
+    pthread_mutex_t mu;
+    /* dyn_kind:
+     * 0=utf8, 1=hint, 2=latin1, 3=png, 4=post_swap_hint,
+     * 5=utf8+html, 6=utf8+png, 7=html_only, 8=uri_only,
+     * 9=hang_targets_save, 10=hint_replay_saved, 11=drop_first_targets */
+    int dyn_kind;
+    unsigned long dyn_ts;
+    bool dyn_has_ts;
+    int dyn_targets_count;
+    bool dyn_drop_once;
+    bool has_saved_req;
+    test_sel_req_t saved_req;
+    uint8_t *dyn_payload;
+    size_t dyn_payload_len;
+    bool dyn_use_win2;
+    bool dyn_clear;
+    bool dyn_cmd_pending;
     atomic_bool ready;
     atomic_bool stop;
     atomic_int payload_served;
@@ -533,6 +556,16 @@ static void *sel_fixture_thread(void *arg) {
     atomic_store(&fx->ready, true);
 
     while (!atomic_load(&fx->stop)) {
+        if (fx->mode == OWNER_MODE_WATCH_DYNAMIC) {
+            pthread_mutex_lock(&fx->mu);
+            if (fx->dyn_cmd_pending) {
+                fx->dyn_cmd_pending = false;
+                Window target_win = fx->dyn_clear ? TR_X11_NONE : (fx->dyn_use_win2 ? fx->win2 : fx->win);
+                fx->set_owner(fx->dpy, fx->clipboard, target_win, TR_X11_CURRENT_TIME);
+                fx->libs.XSync(fx->dpy, 0);
+            }
+            pthread_mutex_unlock(&fx->mu);
+        }
         if (fx->libs.XPending(fx->dpy) == 0) {
             struct pollfd pfd = { .fd = fx->libs.XConnectionNumber(fx->dpy), .events = POLLIN, .revents = 0 };
             if (poll(&pfd, 1, 10) <= 0) continue;
@@ -543,6 +576,108 @@ static void *sel_fixture_thread(void *arg) {
         const test_sel_req_t *req = (const test_sel_req_t *)&ev;
         if (req->property == TR_X11_NONE) {
             send_sel_notify(fx, req, TR_X11_NONE);
+            continue;
+        }
+
+        if (fx->mode == OWNER_MODE_WATCH_DYNAMIC) {
+            pthread_mutex_lock(&fx->mu);
+            int kind = fx->dyn_kind;
+            bool has_ts = fx->dyn_has_ts;
+            unsigned long ts = fx->dyn_ts;
+            int tc = fx->dyn_targets_count;
+            bool drop_now = false;
+            bool replay_stale = false;
+            test_sel_req_t stale_req;
+            memset(&stale_req, 0, sizeof(stale_req));
+            if (req->target == fx->targets) {
+                fx->dyn_targets_count++;
+                if (kind == 9) {
+                    fx->saved_req = *req;
+                    fx->has_saved_req = true;
+                    drop_now = true;
+                } else if (kind == 10 && fx->has_saved_req) {
+                    stale_req = fx->saved_req;
+                    fx->has_saved_req = false;
+                    replay_stale = true;
+                } else if (kind == 11 && fx->dyn_drop_once) {
+                    fx->dyn_drop_once = false;
+                    drop_now = true;
+                }
+            }
+            uint8_t *dp = fx->dyn_payload;
+            size_t dlen = fx->dyn_payload_len;
+            uint8_t *copy = NULL;
+            if ((req->target == fx->utf8 || req->target == fx->string_atom ||
+                 req->target == fx->png_atom || req->target == fx->html_atom ||
+                 req->target == fx->uri_atom) &&
+                dp && dlen > 0) {
+                copy = (uint8_t *)malloc(dlen);
+                if (copy) memcpy(copy, dp, dlen);
+            }
+            pthread_mutex_unlock(&fx->mu);
+
+            if (drop_now) {
+                free(copy);
+                continue;
+            }
+            if (replay_stale) {
+                unsigned long fake_list[2] = { (unsigned long)fx->targets, (unsigned long)fx->utf8 };
+                (void)fx->libs.XChangeProperty(fx->dpy, stale_req.requestor, stale_req.property,
+                                               (Atom)TEST_XA_ATOM, 32, TR_X11_PROP_MODE_REPLACE,
+                                               (const unsigned char *)fake_list, 2);
+                send_sel_notify(fx, &stale_req, stale_req.property);
+            }
+
+            if (req->target == fx->timestamp_atom) {
+                if (has_ts) {
+                    (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                                   (Atom)TEST_XA_INTEGER, 32, TR_X11_PROP_MODE_REPLACE,
+                                                   (const unsigned char *)&ts, 1);
+                    send_sel_notify(fx, req, req->property);
+                } else {
+                    send_sel_notify(fx, req, TR_X11_NONE);
+                }
+            } else if (req->target == fx->targets) {
+                unsigned long list[5];
+                int n = 0;
+                list[n++] = (unsigned long)fx->targets;
+                if (has_ts) list[n++] = (unsigned long)fx->timestamp_atom;
+                if (kind == 1 || kind == 10 || (kind == 4 && tc >= 1)) {
+                    list[n++] = (unsigned long)fx->utf8;
+                    list[n++] = (unsigned long)fx->hint_atom;
+                } else if (kind == 2) {
+                    list[n++] = (unsigned long)fx->string_atom;
+                } else if (kind == 3) {
+                    list[n++] = (unsigned long)fx->png_atom;
+                } else if (kind == 5) {
+                    list[n++] = (unsigned long)fx->utf8;
+                    list[n++] = (unsigned long)fx->html_atom;
+                } else if (kind == 6) {
+                    list[n++] = (unsigned long)fx->utf8;
+                    list[n++] = (unsigned long)fx->png_atom;
+                } else if (kind == 7) {
+                    list[n++] = (unsigned long)fx->html_atom;
+                } else if (kind == 8) {
+                    list[n++] = (unsigned long)fx->uri_atom;
+                } else {
+                    list[n++] = (unsigned long)fx->utf8;
+                }
+                (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                               (Atom)TEST_XA_ATOM, 32, TR_X11_PROP_MODE_REPLACE,
+                                               (const unsigned char *)list, n);
+                send_sel_notify(fx, req, req->property);
+            } else if (req->target == fx->utf8 || req->target == fx->string_atom ||
+                       req->target == fx->png_atom || req->target == fx->html_atom ||
+                       req->target == fx->uri_atom) {
+                (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                               req->target, 8, TR_X11_PROP_MODE_REPLACE,
+                                               copy ? copy : (const unsigned char *)"", (int)dlen);
+                atomic_fetch_add(&fx->payload_served, 1);
+                send_sel_notify(fx, req, req->property);
+            } else {
+                send_sel_notify(fx, req, TR_X11_NONE);
+            }
+            free(copy);
             continue;
         }
 
@@ -629,7 +764,10 @@ static void fixture_start(struct sel_fixture *fx, int mode,
 
     fx->clipboard = fx->libs.XInternAtom(fx->dpy, "CLIPBOARD", 0);
     fx->targets = fx->libs.XInternAtom(fx->dpy, "TARGETS", 0);
+    fx->timestamp_atom = fx->libs.XInternAtom(fx->dpy, "TIMESTAMP", 0);
     fx->utf8 = fx->libs.XInternAtom(fx->dpy, "UTF8_STRING", 0);
+    fx->html_atom = fx->libs.XInternAtom(fx->dpy, "text/html", 0);
+    fx->uri_atom = fx->libs.XInternAtom(fx->dpy, "text/uri-list", 0);
     fx->string_atom = (Atom)TEST_XA_STRING;
     fx->png_atom = fx->libs.XInternAtom(fx->dpy, "image/png", 0);
     fx->hint_atom = fx->libs.XInternAtom(fx->dpy, " \t X-KDE-PasswordManagerHint;v=1 ", 0);
@@ -637,6 +775,15 @@ static void fixture_start(struct sel_fixture *fx, int mode,
     fx->mode = mode;
     fx->payload = payload;
     fx->payload_len = payload_len;
+    CHECK(pthread_mutex_init(&fx->mu, NULL) == 0);
+    if (mode == OWNER_MODE_WATCH_DYNAMIC && payload && payload_len > 0) {
+        fx->dyn_payload = (uint8_t *)malloc(payload_len);
+        CHECK(fx->dyn_payload != NULL);
+        memcpy(fx->dyn_payload, payload, payload_len);
+        fx->dyn_payload_len = payload_len;
+        fx->dyn_has_ts = true;
+        fx->dyn_ts = 100UL;
+    }
     atomic_init(&fx->ready, false);
     atomic_init(&fx->stop, false);
     atomic_init(&fx->payload_served, 0);
@@ -649,9 +796,44 @@ static void fixture_start(struct sel_fixture *fx, int mode,
     }
 }
 
+static void fixture_dyn_set(struct sel_fixture *fx, int kind,
+                            const uint8_t *data, size_t len,
+                            unsigned long ts, bool use_win2, bool clear_owner) {
+    pthread_mutex_lock(&fx->mu);
+    free(fx->dyn_payload);
+    fx->dyn_payload = NULL;
+    fx->dyn_payload_len = 0;
+    if (data && len > 0) {
+        fx->dyn_payload = (uint8_t *)malloc(len);
+        CHECK(fx->dyn_payload != NULL);
+        memcpy(fx->dyn_payload, data, len);
+        fx->dyn_payload_len = len;
+    }
+    fx->dyn_kind = kind;
+    fx->dyn_has_ts = true;
+    fx->dyn_ts = ts;
+    fx->dyn_targets_count = 0;
+    fx->dyn_drop_once = (kind == 11);
+    fx->dyn_use_win2 = use_win2;
+    fx->dyn_clear = clear_owner;
+    fx->dyn_cmd_pending = true;
+    pthread_mutex_unlock(&fx->mu);
+    for (int i = 0; i < 100; ++i) {
+        pthread_mutex_lock(&fx->mu);
+        bool done = !fx->dyn_cmd_pending;
+        pthread_mutex_unlock(&fx->mu);
+        if (done) break;
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 2 * 1000 * 1000 };
+        nanosleep(&nap, NULL);
+    }
+}
+
 static void fixture_stop(struct sel_fixture *fx) {
     atomic_store(&fx->stop, true);
     pthread_join(fx->thr, NULL);
+    free(fx->dyn_payload);
+    fx->dyn_payload = NULL;
+    pthread_mutex_destroy(&fx->mu);
     fx->libs.XDestroyWindow(fx->dpy, fx->win);
     fx->libs.XDestroyWindow(fx->dpy, fx->win2);
     fx->libs.XCloseDisplay(fx->dpy);
@@ -831,11 +1013,223 @@ static void test_xvfb_native_and_xclip(void) {
     CHECK(count_open_fds() == fd_before);
 }
 
+static void test_xvfb_watch_lifecycle(void) {
+    const char *env_dpy = getenv("DISPLAY");
+    const char *req_env = getenv("TR_REQUIRE_X11_TESTS");
+    const bool require = (req_env && req_env[0] && strcmp(req_env, "0") != 0);
+    if (!env_dpy || !env_dpy[0] || !tr_proc_find_in_path("xclip")) {
+        if (require) exit(1);
+        return;
+    }
+    if (!can_open_x11_display()) {
+        if (require) exit(1);
+        return;
+    }
+
+    const int fd_before = count_open_fds();
+    struct sel_fixture fx;
+    fixture_start(&fx, OWNER_MODE_WATCH_DYNAMIC, (const uint8_t *)"baseline", 8);
+
+    tr_clip_x11_watch_t *w = tr_clip_x11_watch_open();
+    CHECK(w != NULL);
+
+    uint8_t *text = NULL;
+    size_t tlen = 0;
+    bool fetch_only = false;
+
+    /* 1. First poll builds silent baseline (must NOT emit "baseline") */
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(text == NULL && tlen == 0 && !fetch_only);
+
+    /* 2. Repeat poll with no change -> NONE */
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+
+    /* 3. Switch owner with new text -> TR_CLIP_EVT_TEXT */
+    fixture_dyn_set(&fx, 0, (const uint8_t *)"owner2-text", 11, 200UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 11 && memcmp(text, "owner2-text", 11) == 0 && !fetch_only);
+    free(text);
+    text = NULL;
+
+    /* 4. Same owner changes TIMESTAMP with new text -> TR_CLIP_EVT_TEXT */
+    fixture_dyn_set(&fx, 0, (const uint8_t *)"ts-update", 9, 300UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 9 && memcmp(text, "ts-update", 9) == 0 && !fetch_only);
+    free(text);
+    text = NULL;
+
+    /* 5. Repeat poll with same TIMESTAMP -> NONE */
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+
+    /* 6. x-kde-passwordManagerHint variant -> NONE (never emits TEXT/RICH/fetch_only) */
+    atomic_store(&fx.payload_served, 0);
+    fixture_dyn_set(&fx, 1, (const uint8_t *)"TOP_SECRET", 10, 400UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(text == NULL && !fetch_only && atomic_load(&fx.payload_served) == 0);
+
+    /* 7. Post-read TARGETS swap to password hint -> NONE */
+    fixture_dyn_set(&fx, 4, (const uint8_t *)"SWAP_SECRET", 11, 500UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(text == NULL && !fetch_only);
+
+    /* 8. Latin-1 STRING \xe9 -> UTF-8 \xc3\xa9 */
+    fixture_dyn_set(&fx, 2, (const uint8_t *)"\xe9", 1, 600UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 2 && text[0] == 0xc3 && text[1] == 0xa9 && !fetch_only);
+    free(text);
+    text = NULL;
+
+    /* 9. >64 KiB text -> TR_CLIP_EVT_TEXT with fetch_only=true and text=NULL */
+    const size_t big_len = 70000u;
+    uint8_t *big = (uint8_t *)malloc(big_len);
+    CHECK(big != NULL);
+    memset(big, 'Z', big_len);
+    const uint64_t big_hash = tr_clipboard_x11_text_hash(big, big_len);
+    fixture_dyn_set(&fx, 0, big, big_len, 700UL, true, false);
+    free(big);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text == NULL && tlen == 0 && fetch_only);
+
+    /* 9b. >64 KiB text note_written(hash, len, false) suppresses fetch_only echo (#112-1) */
+    tr_clip_x11_watch_note_written(w, big_hash, big_len, false);
+    big = (uint8_t *)malloc(big_len);
+    CHECK(big != NULL);
+    memset(big, 'Z', big_len);
+    fixture_dyn_set(&fx, 0, big, big_len, 750UL, false, false);
+    free(big);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(text == NULL && !fetch_only);
+
+    /* 10. image/png only -> TR_CLIP_EVT_RICH */
+    const uint8_t png_bytes[] = { 0x89, 'P', 'N', 'G', 0x00, 0x01 };
+    fixture_dyn_set(&fx, 3, png_bytes, sizeof(png_bytes), 800UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_RICH);
+    CHECK(text == NULL && !fetch_only);
+
+    /* 10b. Coexistence & pure rich targets (#112-7) */
+    fixture_dyn_set(&fx, 5, (const uint8_t *)"html-plus-text", 14, 810UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 14 && memcmp(text, "html-plus-text", 14) == 0);
+    free(text); text = NULL;
+
+    fixture_dyn_set(&fx, 6, (const uint8_t *)"png-plus-text", 13, 820UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 13 && memcmp(text, "png-plus-text", 13) == 0);
+    free(text); text = NULL;
+
+    fixture_dyn_set(&fx, 7, (const uint8_t *)"<b>only</b>", 11, 830UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_RICH);
+
+    fixture_dyn_set(&fx, 8, (const uint8_t *)"file:///tmp/a\r\n", 15, 840UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_RICH);
+
+    /* 11. Multi-slot note_written echo suppression (A->B and A->rich, #112-3) */
+    const char *echo_a = "echo-slot-A";
+    const char *echo_b = "echo-slot-B";
+    tr_clip_x11_watch_note_written(w, tr_clipboard_x11_text_hash((const uint8_t *)echo_a, strlen(echo_a)),
+                                   strlen(echo_a), false);
+    tr_clip_x11_watch_note_written(w, tr_clipboard_x11_text_hash((const uint8_t *)echo_b, strlen(echo_b)),
+                                   strlen(echo_b), false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    fixture_dyn_set(&fx, 0, (const uint8_t *)echo_a, strlen(echo_a), 900UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    fixture_dyn_set(&fx, 0, (const uint8_t *)echo_b, strlen(echo_b), 910UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+
+    tr_clip_x11_watch_note_written(w, tr_clipboard_x11_text_hash((const uint8_t *)"echo-ar", 7), 7, false);
+    tr_clip_x11_watch_note_written(w, 0, 0, true);
+    fixture_dyn_set(&fx, 0, (const uint8_t *)"echo-ar", 7, 920UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    fixture_dyn_set(&fx, 3, png_bytes, sizeof(png_bytes), 930UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+
+    /* Delayed xclip claim via real tr_clipboard_x11_write */
+    const char *xclip_echo = "xclip-echo-世界";
+    tr_clip_x11_watch_note_written(w, tr_clipboard_x11_text_hash((const uint8_t *)xclip_echo, strlen(xclip_echo)),
+                                   strlen(xclip_echo), false);
+    CHECK(tr_clipboard_x11_write("text/plain;charset=utf-8",
+                                 (const uint8_t *)xclip_echo, strlen(xclip_echo)) == 0);
+    bool saw_evt = false;
+    for (int i = 0; i < 5; ++i) {
+        if (tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) != TR_CLIP_EVT_NONE) {
+            saw_evt = true;
+            free(text);
+            text = NULL;
+        }
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+        nanosleep(&nap, NULL);
+    }
+    CHECK(!saw_evt);
+
+    /* 12. Clear owner to None, then copy new content -> fires normally */
+    fixture_dyn_set(&fx, 0, NULL, 0, 1000UL, false, true);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    fixture_dyn_set(&fx, 0, (const uint8_t *)"after-clear", 11, 1100UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 11 && memcmp(text, "after-clear", 11) == 0 && !fetch_only);
+    free(text);
+    text = NULL;
+
+    /* 13. Rich echo suppression */
+    tr_clip_x11_watch_note_written(w, 0, 0, true);
+    fixture_dyn_set(&fx, 3, png_bytes, sizeof(png_bytes), 1200UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+
+    /* 14. UTF-8 2/3/4-byte, C0 control, truncated, overlong, surrogate, embedded NUL (#112-7) */
+    const uint8_t utf8_ok[] = "\x01\t\n\xc3\xa9\xe4\xb8\xad\xf0\x9f\x9a\x80";
+    fixture_dyn_set(&fx, 0, utf8_ok, sizeof(utf8_ok) - 1u, 1300UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == sizeof(utf8_ok) - 1u && memcmp(text, utf8_ok, tlen) == 0);
+    free(text); text = NULL;
+
+    static const struct { const uint8_t *b; size_t n; } k_bad_utf8[] = {
+        { (const uint8_t *)"\xc3", 1 },
+        { (const uint8_t *)"\xe4\xb8", 2 },
+        { (const uint8_t *)"\xf0\x9f\x9a", 3 },
+        { (const uint8_t *)"\xc0\xaf", 2 },
+        { (const uint8_t *)"\xed\xa0\x80", 3 },
+        { (const uint8_t *)"a\x00""b", 3 },
+    };
+    for (size_t i = 0; i < sizeof(k_bad_utf8) / sizeof(k_bad_utf8[0]); ++i) {
+        fixture_dyn_set(&fx, 0, k_bad_utf8[i].b, k_bad_utf8[i].n, 1310UL + (unsigned long)i, (i & 1) != 0, false);
+        CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+        CHECK(text == NULL && !fetch_only);
+    }
+
+    /* 15. Slow owner A times out -> switch to password owner B with stale replay -> zero payload fetch (#110-1) */
+    fixture_dyn_set(&fx, 9, (const uint8_t *)"SLOW_A", 6, 1400UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    atomic_store(&fx.payload_served, 0);
+    fixture_dyn_set(&fx, 10, (const uint8_t *)"PWD_B_SECRET", 12, 1500UL, true, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(text == NULL && !fetch_only && atomic_load(&fx.payload_served) == 0);
+
+    /* 16. Transient non-blocked timeout retries once and succeeds (#112-6) */
+    fixture_dyn_set(&fx, 11, (const uint8_t *)"retry-ok", 8, 1600UL, false, false);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_NONE);
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, NULL) == TR_CLIP_EVT_TEXT);
+    CHECK(text != NULL && tlen == 8 && memcmp(text, "retry-ok", 8) == 0);
+    free(text); text = NULL;
+
+    /* 17. stop_flag=true returns NONE immediately even with hanging owner (#110-4) */
+    atomic_bool stop_now;
+    atomic_init(&stop_now, true);
+    fixture_dyn_set(&fx, 9, (const uint8_t *)"HANG", 4, 1700UL, true, false);
+    int64_t ts0 = now_ms();
+    CHECK(tr_clip_x11_watch_poll(w, &text, &tlen, &fetch_only, &stop_now) == TR_CLIP_EVT_NONE);
+    CHECK(now_ms() - ts0 < 100);
+
+    tr_clip_x11_watch_close(w);
+    fixture_stop(&fx);
+    CHECK(count_open_fds() == fd_before);
+}
+
 int main(void) {
     test_parse_targets_and_latin1();
     test_write_xsel_argv_timeout_and_eintr();
     test_wayland_fail_closed_and_parsing();
     test_xvfb_native_and_xclip();
+    test_xvfb_watch_lifecycle();
     printf("test_x11_clipboard: %d checks passed\n", g_checks);
     return 0;
 }

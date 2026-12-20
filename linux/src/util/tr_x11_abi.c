@@ -122,6 +122,11 @@ bool tr_x11_load(tr_x11_libs_t *libs) {
     LOAD_REQ(libs->x11_so, XFreeCursor);
     LOAD_REQ(libs->x11_so, XCreateGC);
     LOAD_REQ(libs->x11_so, XFreeGC);
+    LOAD_REQ(libs->x11_so, XSetSubwindowMode);
+    LOAD_REQ(libs->x11_so, XQueryExtension);
+    LOAD_REQ(libs->x11_so, XCreatePixmap);
+    LOAD_REQ(libs->x11_so, XFreePixmap);
+    LOAD_REQ(libs->x11_so, XCopyArea);
 
     LOAD_REQ(libs->x11_so, XGetImage);
     LOAD_REQ(libs->x11_so, XCreateImage);
@@ -206,6 +211,35 @@ bool tr_x11_load(tr_x11_libs_t *libs) {
         libs->has_xtst = ok;
     }
 
+    libs->x11_xcb_so = dlopen("libX11-xcb.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    /* Pin libxcb-dri3 and libXrender: libXrender hooks XESetCloseDisplay into libX11,
+     * so unmapping before a Display closes would jump into freed code. */
+    libs->xcb_dri3_so = dlopen("libxcb-dri3.so.0", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (libs->x11_xcb_so && libs->xcb_dri3_so) {
+        bool ok = true;
+        LOAD_OPT_ALL(libs->x11_xcb_so, ok, XGetXCBConnection);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_query_version);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_query_version_reply);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_buffers_from_pixmap);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_buffers_from_pixmap_reply);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_buffers_from_pixmap_strides);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_buffers_from_pixmap_offsets);
+        LOAD_OPT_ALL(libs->xcb_dri3_so, ok, xcb_dri3_buffers_from_pixmap_reply_fds);
+        libs->has_dri3 = ok;
+    }
+
+    libs->xrender_so = dlopen("libXrender.so.1", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    if (libs->xrender_so) {
+        bool ok = true;
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderQueryExtension);
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderFindVisualFormat);
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderFindStandardFormat);
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderCreatePicture);
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderFreePicture);
+        LOAD_OPT_ALL(libs->xrender_so, ok, XRenderComposite);
+        libs->has_xrender = ok;
+    }
+
     return true;
 
 fail:
@@ -217,6 +251,9 @@ void tr_x11_unload(tr_x11_libs_t *libs) {
     if (!libs) {
         return;
     }
+    close_so(&libs->xrender_so);
+    close_so(&libs->xcb_dri3_so);
+    close_so(&libs->x11_xcb_so);
     close_so(&libs->xtst_so);
     close_so(&libs->xrandr_so);
     close_so(&libs->xfixes_so);

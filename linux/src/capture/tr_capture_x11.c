@@ -6,6 +6,8 @@
 #include "util/tr_x11_abi.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -33,6 +35,8 @@ static const int k_settle_intervals_ms[TR_X11_SETTLE_STEPS] = {35, 50, 70, 95, 1
  * fixes display scale at 1.0, and does not dynamically spawn Xvfb; upgrade when
  * idle CPU, HiDPI XFCE4 sharpness, or dynamic headless sessions matter. */
 
+static _Atomic uint64_t g_next_dmabuf_id = 1;
+
 typedef struct {
     uint8_t *data;
     size_t   cap;
@@ -41,6 +45,31 @@ typedef struct {
     uint32_t height;
     uint32_t stride;
 } x11_slot_t;
+
+typedef struct {
+    Pixmap   pixmap;
+    Picture  pic;
+    int      dmabuf_fd;
+    uint64_t dmabuf_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t drm_format;
+    uint64_t drm_modifier;
+} x11_dri3_slot_t;
+
+typedef struct {
+    x11_dri3_slot_t    slots[TR_X11_BUF_SLOTS];
+    GC                 gc;
+    bool               has_xrender;
+    XRenderPictFormat *argb_fmt;
+    Pixmap             cur_pixmap;
+    Picture            cur_pic;
+    unsigned long      cur_serial;
+    uint32_t           cur_w;
+    uint32_t           cur_h;
+    bool               cur_valid;
+} x11_dri3_t;
 
 typedef struct {
     XShmSegmentInfo seg;
@@ -63,12 +92,14 @@ struct tr_capture_x11 {
     atomic_bool  stop_req;
     atomic_bool  settle_req;
     atomic_bool  show_cursor;
+    atomic_bool  dmabuf_disabled;
     atomic_bool  force_xgetimage;
     bool         has_custom_libs;
     tr_x11_libs_t custom_libs;
     int          wake_fd;
 
     x11_slot_t   slots[TR_X11_BUF_SLOTS];
+    x11_dri3_t   dri3;
 
     pthread_t       worker_thread;
     bool            worker_started;
@@ -77,6 +108,7 @@ struct tr_capture_x11 {
     bool            mb_stop;
     bool            mb_has_frame;
     bool            mb_has_new;
+    bool            mb_is_dmabuf;
     bool            mb_is_settle;
     int             mb_idx;
     int             worker_idx;
@@ -609,28 +641,422 @@ static bool reprobe_display_target(const tr_x11_libs_t *x11, Display *dpy,
     return true;
 }
 
-static void emit_slot(tr_capture_x11_t *cap, int slot_idx, bool is_settle, int64_t pts_us) {
-    if (!cap->on_frame || slot_idx < 0 || slot_idx >= TR_X11_BUF_SLOTS) {
+static void dri3_cursor_destroy(const tr_x11_libs_t *x11, Display *dpy, x11_dri3_t *dri3) {
+    if (dri3->cur_pic != TR_X11_NONE && dpy && x11 && x11->XRenderFreePicture) {
+        x11->XRenderFreePicture(dpy, dri3->cur_pic);
+    }
+    dri3->cur_pic = TR_X11_NONE;
+    if (dri3->cur_pixmap != TR_X11_NONE && dpy && x11 && x11->XFreePixmap) {
+        x11->XFreePixmap(dpy, dri3->cur_pixmap);
+    }
+    dri3->cur_pixmap = TR_X11_NONE;
+    dri3->cur_serial = 0;
+    dri3->cur_w = 0;
+    dri3->cur_h = 0;
+    dri3->cur_valid = false;
+}
+
+static void dri3_destroy(const tr_x11_libs_t *x11, Display *dpy, x11_dri3_t *dri3) {
+    dri3_cursor_destroy(x11, dpy, dri3);
+    for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
+        x11_dri3_slot_t *s = &dri3->slots[i];
+        if (s->dmabuf_fd >= 0) {
+            close(s->dmabuf_fd);
+            s->dmabuf_fd = -1;
+        }
+        if (s->pic != TR_X11_NONE && dpy && x11 && x11->XRenderFreePicture) {
+            x11->XRenderFreePicture(dpy, s->pic);
+        }
+        s->pic = TR_X11_NONE;
+        if (s->pixmap != TR_X11_NONE && dpy && x11 && x11->XFreePixmap) {
+            x11->XFreePixmap(dpy, s->pixmap);
+        }
+        s->pixmap = TR_X11_NONE;
+        s->dmabuf_id = 0;
+        s->width = 0;
+        s->height = 0;
+        s->stride = 0;
+        s->drm_format = 0;
+        s->drm_modifier = 0;
+    }
+    if (dri3->gc && dpy && x11 && x11->XFreeGC) {
+        x11->XFreeGC(dpy, dri3->gc);
+    }
+    dri3->gc = NULL;
+    dri3->has_xrender = false;
+    dri3->argb_fmt = NULL;
+}
+
+static bool dri3_init(const tr_x11_libs_t *x11, Display *dpy, int scr, Window root,
+                      int src_x, int src_y, int w, int h, x11_dri3_t *dri3) {
+    memset(dri3, 0, sizeof(*dri3));
+    for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
+        dri3->slots[i].dmabuf_fd = -1;
+    }
+    if (w <= 0 || h <= 0 || w > 65535 || h > 65535 || !x11->has_dri3 ||
+        !x11->XQueryExtension || !x11->XCreatePixmap || !x11->XFreePixmap ||
+        !x11->XCreateGC || !x11->XFreeGC || !x11->XSetSubwindowMode ||
+        !x11->XCopyArea || !x11->XSync || !x11->XGetXCBConnection ||
+        !x11->xcb_dri3_query_version || !x11->xcb_dri3_query_version_reply ||
+        !x11->xcb_dri3_buffers_from_pixmap || !x11->xcb_dri3_buffers_from_pixmap_reply ||
+        !x11->xcb_dri3_buffers_from_pixmap_strides ||
+        !x11->xcb_dri3_buffers_from_pixmap_offsets ||
+        !x11->xcb_dri3_buffers_from_pixmap_reply_fds) {
+        return false;
+    }
+
+    int maj = 0, ev = 0, err_base = 0;
+    if (!x11->XQueryExtension(dpy, "DRI3", &maj, &ev, &err_base)) {
+        return false;
+    }
+
+    xcb_connection_t *conn = x11->XGetXCBConnection(dpy);
+    if (!conn) {
+        return false;
+    }
+    xcb_generic_error_t *qerr = NULL;
+    xcb_dri3_query_version_cookie_t qck = x11->xcb_dri3_query_version(conn, 1, 2);
+    xcb_dri3_query_version_reply_t *qv = x11->xcb_dri3_query_version_reply(conn, qck, &qerr);
+    bool ver_ok = (qv && !qerr &&
+                   (qv->major_version > 1u ||
+                    (qv->major_version == 1u && qv->minor_version >= 2u)));
+    free(qerr);
+    free(qv);
+    if (!ver_ok) {
+        return false;
+    }
+
+    int depth = 0;
+    Visual *vis = NULL;
+    XWindowAttributes attr;
+    memset(&attr, 0, sizeof(attr));
+    bool have_attrs = false;
+    if (x11->XGetWindowAttributes && x11->XGetWindowAttributes(dpy, root, &attr) &&
+        attr.visual) {
+        depth = attr.depth;
+        vis = attr.visual;
+        have_attrs = true;
+    } else {
+        if (x11->XDefaultDepth) depth = x11->XDefaultDepth(dpy, scr);
+        if (x11->XDefaultVisual) vis = x11->XDefaultVisual(dpy, scr);
+    }
+    if ((depth != 24 && depth != 32) || !vis || vis->class != TR_X11_TRUE_COLOR ||
+        vis->red_mask != 0x00FF0000UL || vis->green_mask != 0x0000FF00UL ||
+        vis->blue_mask != 0x000000FFUL) {
+        return false;
+    }
+    if (have_attrs &&
+        (src_x < 0 || src_y < 0 ||
+         (int64_t)src_x + (int64_t)w > (int64_t)attr.width ||
+         (int64_t)src_y + (int64_t)h > (int64_t)attr.height)) {
+        return false;
+    }
+
+    XRenderPictFormat *vis_fmt = NULL;
+    if (x11->has_xrender && x11->XRenderQueryExtension && x11->XRenderFindVisualFormat &&
+        x11->XRenderFindStandardFormat && x11->XRenderCreatePicture &&
+        x11->XRenderFreePicture && x11->XRenderComposite) {
+        int xr_ev = 0, xr_err = 0;
+        if (x11->XRenderQueryExtension(dpy, &xr_ev, &xr_err)) {
+            vis_fmt = x11->XRenderFindVisualFormat(dpy, vis);
+            XRenderPictFormat *argb_fmt =
+                x11->XRenderFindStandardFormat(dpy, TR_X11_PICT_STANDARD_ARGB32);
+            if (vis_fmt && argb_fmt) {
+                dri3->has_xrender = true;
+                dri3->argb_fmt = argb_fmt;
+            }
+        }
+    }
+
+    dri3->gc = x11->XCreateGC(dpy, root, 0, NULL);
+    if (!dri3->gc) {
+        dri3_destroy(x11, dpy, dri3);
+        return false;
+    }
+    (void)x11->XSetSubwindowMode(dpy, dri3->gc, TR_X11_INCLUDE_INFERIORS);
+
+    for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
+        x11_dri3_slot_t *s = &dri3->slots[i];
+        uint64_t err_before = tr_x11_error_count();
+        Pixmap pm = x11->XCreatePixmap(dpy, root, (unsigned int)w, (unsigned int)h,
+                                       (unsigned int)depth);
+        if (pm == TR_X11_NONE) {
+            goto fail;
+        }
+        s->pixmap = pm;
+
+        /* Touch the pixmap once via XCopyArea so glamor allocates the backing BO. */
+        int copy_rc = x11->XCopyArea(dpy, root, pm, dri3->gc, src_x, src_y,
+                                     (unsigned int)w, (unsigned int)h, 0, 0);
+        int sync_rc = x11->XSync(dpy, 0);
+        if (copy_rc == 0 || sync_rc == 0 || tr_x11_error_count() != err_before) {
+            goto fail;
+        }
+
+        xcb_generic_error_t *berr = NULL;
+        xcb_dri3_buffers_from_pixmap_cookie_t bck =
+            x11->xcb_dri3_buffers_from_pixmap(conn, (xcb_pixmap_t)pm);
+        xcb_dri3_buffers_from_pixmap_reply_t *rep =
+            x11->xcb_dri3_buffers_from_pixmap_reply(conn, bck, &berr);
+        if (!rep || berr) {
+            free(berr);
+            free(rep);
+            goto fail;
+        }
+
+        uint8_t nfd = rep->nfd;
+        uint32_t *strides = x11->xcb_dri3_buffers_from_pixmap_strides(rep);
+        uint32_t *offsets = x11->xcb_dri3_buffers_from_pixmap_offsets(rep);
+        int *fds = x11->xcb_dri3_buffers_from_pixmap_reply_fds(conn, rep);
+        uint64_t plane_bytes = (nfd == 1 && strides) ? (uint64_t)strides[0] * (uint64_t)h : 0;
+        bool ok = (nfd == 1 && strides && offsets && fds &&
+                   rep->width == (uint32_t)w &&
+                   rep->height == (uint32_t)h &&
+                   offsets[0] == 0 &&
+                   strides[0] <= (uint32_t)INT_MAX &&
+                   (uint64_t)strides[0] >= (uint64_t)w * 4ULL &&
+                   plane_bytes <= (uint64_t)UINT32_MAX &&
+                   (rep->depth == 24 || rep->depth == 32) &&
+                   rep->bpp == 32 &&
+                   fds[0] >= 0);
+        if (ok) {
+            off_t fd_sz = lseek(fds[0], 0, SEEK_END);
+            if (fd_sz > 0 && plane_bytes > (uint64_t)fd_sz) {
+                ok = false;
+            }
+        }
+        if (ok && fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0) {
+            ok = false;
+        }
+        if (!ok) {
+            if (fds) {
+                for (uint8_t j = 0; j < nfd; j++) {
+                    if (fds[j] >= 0) {
+                        close(fds[j]);
+                    }
+                }
+            }
+            free(rep);
+            goto fail;
+        }
+
+        s->dmabuf_fd = fds[0];
+        uint64_t id = atomic_fetch_add(&g_next_dmabuf_id, 1);
+        if (id == 0) {
+            id = atomic_fetch_add(&g_next_dmabuf_id, 1);
+        }
+        s->dmabuf_id = id;
+        s->width = (uint32_t)w;
+        s->height = (uint32_t)h;
+        s->stride = strides[0];
+        s->drm_format = TR_DRM_FORMAT_XRGB8888;
+        s->drm_modifier = rep->modifier;
+        free(rep);
+
+        if (dri3->has_xrender) {
+            Picture pic = x11->XRenderCreatePicture(dpy, pm, vis_fmt, 0, NULL);
+            if (pic != TR_X11_NONE) {
+                s->pic = pic;
+            } else {
+                dri3->has_xrender = false;
+                for (int j = 0; j < i; j++) {
+                    if (dri3->slots[j].pic != TR_X11_NONE) {
+                        x11->XRenderFreePicture(dpy, dri3->slots[j].pic);
+                        dri3->slots[j].pic = TR_X11_NONE;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+
+fail:
+    dri3_destroy(x11, dpy, dri3);
+    return false;
+}
+
+static void dri3_composite_cursor(const tr_x11_libs_t *x11, Display *dpy,
+                                  x11_dri3_t *dri3, x11_dri3_slot_t *slot,
+                                  const tr_display_t *target) {
+    if (!dri3->has_xrender || slot->pic == TR_X11_NONE ||
+        !x11->XFixesGetCursorImage || !x11->XCreateImage || !x11->XPutImage ||
+        !x11->XFree) {
         return;
     }
-    x11_slot_t *slot = &cap->slots[slot_idx];
-    if (!slot->data || slot->size == 0) {
+    XFixesCursorImage *cur = x11->XFixesGetCursorImage(dpy);
+    if (!cur || !cur->pixels || cur->width == 0 || cur->height == 0) {
+        if (cur) x11->XFree(cur);
+        return;
+    }
+
+    int64_t ox = (int64_t)cur->x - (int64_t)target->x - (int64_t)cur->xhot;
+    int64_t oy = (int64_t)cur->y - (int64_t)target->y - (int64_t)cur->yhot;
+    int64_t x1 = ox > 0 ? ox : 0;
+    int64_t y1 = oy > 0 ? oy : 0;
+    int64_t x2 = ox + (int64_t)cur->width;
+    int64_t y2 = oy + (int64_t)cur->height;
+    if (x2 > (int64_t)target->width) x2 = (int64_t)target->width;
+    if (y2 > (int64_t)target->height) y2 = (int64_t)target->height;
+    if (x2 <= x1 || y2 <= y1) {
+        x11->XFree(cur);
+        return;
+    }
+
+    uint32_t cw = cur->width;
+    uint32_t ch = cur->height;
+    if (cw > 512u || ch > 512u) {
+        x11->XFree(cur);
+        return;
+    }
+    if (!dri3->cur_valid || dri3->cur_serial != cur->cursor_serial ||
+        dri3->cur_w != cw || dri3->cur_h != ch) {
+        dri3_cursor_destroy(x11, dpy, dri3);
+        size_t bytes = (size_t)cw * (size_t)ch * 4u;
+        uint8_t *buf = (uint8_t *)malloc(bytes);
+        if (!buf) {
+            x11->XFree(cur);
+            return;
+        }
+        size_t npx = (size_t)cw * (size_t)ch;
+        for (size_t i = 0; i < npx; i++) {
+            uint32_t px = (uint32_t)cur->pixels[i];
+            buf[i * 4u + 0] = (uint8_t)(px & 0xFFu);
+            buf[i * 4u + 1] = (uint8_t)((px >> 8) & 0xFFu);
+            buf[i * 4u + 2] = (uint8_t)((px >> 16) & 0xFFu);
+            buf[i * 4u + 3] = (uint8_t)((px >> 24) & 0xFFu);
+        }
+
+        uint64_t cur_err_before = tr_x11_error_count();
+        Pixmap pm = x11->XCreatePixmap(dpy, slot->pixmap, cw, ch, 32);
+        if (pm == TR_X11_NONE) {
+            free(buf);
+            x11->XFree(cur);
+            return;
+        }
+        dri3->cur_pixmap = pm;
+
+        Picture pic = x11->XRenderCreatePicture(dpy, pm, dri3->argb_fmt, 0, NULL);
+        if (pic == TR_X11_NONE) {
+            free(buf);
+            dri3_cursor_destroy(x11, dpy, dri3);
+            dri3->has_xrender = false;
+            x11->XFree(cur);
+            return;
+        }
+        dri3->cur_pic = pic;
+
+        GC cur_gc = x11->XCreateGC(dpy, pm, 0, NULL);
+        if (!cur_gc) {
+            free(buf);
+            dri3_cursor_destroy(x11, dpy, dri3);
+            dri3->has_xrender = false;
+            x11->XFree(cur);
+            return;
+        }
+
+        XImage *img = x11->XCreateImage(dpy, NULL, 32, TR_X11_ZPIXMAP, 0,
+                                        (char *)buf, cw, ch, 32, (int)(cw * 4u));
+        if (!img) {
+            x11->XFreeGC(dpy, cur_gc);
+            free(buf);
+            dri3_cursor_destroy(x11, dpy, dri3);
+            dri3->has_xrender = false;
+            x11->XFree(cur);
+            return;
+        }
+        (void)x11->XPutImage(dpy, pm, cur_gc, img, 0, 0, 0, 0, cw, ch);
+        img->data = NULL;
+        if (img->f.destroy_image) {
+            img->f.destroy_image(img);
+        } else if (x11->XDestroyImage) {
+            x11->XDestroyImage(img);
+        }
+        free(buf);
+        x11->XFreeGC(dpy, cur_gc);
+
+        /* Isolate depth-32 cursor X errors so they never tear down the DRI3 pool. */
+        int cur_sync_rc = x11->XSync(dpy, 0);
+        if (cur_sync_rc == 0 || tr_x11_error_count() != cur_err_before) {
+            dri3_cursor_destroy(x11, dpy, dri3);
+            dri3->has_xrender = false;
+            x11->XFree(cur);
+            return;
+        }
+
+        dri3->cur_serial = cur->cursor_serial;
+        dri3->cur_w = cw;
+        dri3->cur_h = ch;
+        dri3->cur_valid = true;
+    }
+
+    uint64_t comp_err_before = tr_x11_error_count();
+    x11->XRenderComposite(dpy, TR_X11_PICT_OP_OVER,
+                          dri3->cur_pic, TR_X11_NONE, slot->pic,
+                          (int)(x1 - ox), (int)(y1 - oy), 0, 0,
+                          (int)x1, (int)y1,
+                          (unsigned int)(x2 - x1), (unsigned int)(y2 - y1));
+    int comp_sync_rc = x11->XSync(dpy, 0);
+    if (comp_sync_rc == 0 || tr_x11_error_count() != comp_err_before) {
+        dri3_cursor_destroy(x11, dpy, dri3);
+    }
+    x11->XFree(cur);
+}
+
+static void emit_slot(tr_capture_x11_t *cap, int slot_idx, bool is_dmabuf,
+                      bool is_settle, int64_t pts_us) {
+    if (!cap->on_frame || slot_idx < 0 || slot_idx >= TR_X11_BUF_SLOTS) {
         return;
     }
     tr_frame_t f;
     memset(&f, 0, sizeof(f));
-    f.width = slot->width;
-    f.height = slot->height;
-    f.stride = slot->stride;
-    f.drm_format = TR_DRM_FORMAT_XRGB8888;
-    f.dmabuf_fd = -1;
-    f.shm_data = slot->data;
-    f.shm_size = slot->size;
-    f.pts_us = pts_us;
-    f.is_dmabuf = false;
-    f.is_settle = is_settle;
-    f.y_invert = false;
+    if (is_dmabuf) {
+        x11_dri3_slot_t *ds = &cap->dri3.slots[slot_idx];
+        if (ds->dmabuf_fd < 0 || ds->dmabuf_id == 0) {
+            return;
+        }
+        f.width = ds->width;
+        f.height = ds->height;
+        f.stride = ds->stride;
+        f.drm_format = ds->drm_format;
+        f.drm_modifier = ds->drm_modifier;
+        f.dmabuf_fd = ds->dmabuf_fd;
+        f.dmabuf_id = ds->dmabuf_id;
+        f.shm_data = NULL;
+        f.shm_size = 0;
+        f.pts_us = pts_us;
+        f.is_dmabuf = true;
+        f.is_settle = is_settle;
+        f.y_invert = false;
+    } else {
+        x11_slot_t *slot = &cap->slots[slot_idx];
+        if (!slot->data || slot->size == 0) {
+            return;
+        }
+        f.width = slot->width;
+        f.height = slot->height;
+        f.stride = slot->stride;
+        f.drm_format = TR_DRM_FORMAT_XRGB8888;
+        f.dmabuf_fd = -1;
+        f.shm_data = slot->data;
+        f.shm_size = slot->size;
+        f.pts_us = pts_us;
+        f.is_dmabuf = false;
+        f.is_settle = is_settle;
+        f.y_invert = false;
+    }
     cap->on_frame(&f, cap->userdata);
+}
+
+static void wait_worker_idle(tr_capture_x11_t *cap) {
+    pthread_mutex_lock(&cap->mb_mu);
+    cap->mb_has_frame = false;
+    cap->mb_has_new = false;
+    cap->mb_idx = -1;
+    cap->mb_is_dmabuf = false;
+    while (cap->worker_idx >= 0 && !cap->mb_stop) {
+        pthread_cond_wait(&cap->mb_cv, &cap->mb_mu);
+    }
+    pthread_mutex_unlock(&cap->mb_mu);
 }
 
 static void *worker_main(void *arg) {
@@ -644,13 +1070,14 @@ static void *worker_main(void *arg) {
             break;
         }
         int idx = cap->mb_idx;
+        bool is_dmabuf = cap->mb_is_dmabuf;
         bool is_settle = cap->mb_is_settle;
         int64_t pts_us = cap->mb_pts_us;
         cap->mb_has_new = false;
         cap->worker_idx = idx;
         pthread_mutex_unlock(&cap->mb_mu);
 
-        emit_slot(cap, idx, is_settle, pts_us);
+        emit_slot(cap, idx, is_dmabuf, is_settle, pts_us);
 
         pthread_mutex_lock(&cap->mb_mu);
         cap->worker_idx = -1;
@@ -717,13 +1144,22 @@ static void *capture_thread_main(void *arg) {
     x11_shm_t shm;
     memset(&shm, 0, sizeof(shm));
     shm.seg.shmid = -1;
-    bool use_shm = !atomic_load(&cap->force_xgetimage) &&
+    for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
+        cap->dri3.slots[i].dmabuf_fd = -1;
+    }
+    bool use_dri3 = !atomic_load(&cap->dmabuf_disabled) &&
+                    !atomic_load(&cap->force_xgetimage) &&
+                    dri3_init(&x11, dpy, scr, root, target.x, target.y,
+                              target.width, target.height, &cap->dri3);
+    bool use_shm = !use_dri3 &&
+                   !atomic_load(&cap->force_xgetimage) &&
                    shm_init(&x11, dpy, scr, target.width, target.height, &shm);
 
     pthread_mutex_lock(&cap->mb_mu);
     cap->mb_stop = false;
     cap->mb_has_frame = false;
     cap->mb_has_new = false;
+    cap->mb_is_dmabuf = false;
     cap->mb_is_settle = false;
     cap->mb_idx = -1;
     cap->worker_idx = -1;
@@ -731,6 +1167,7 @@ static void *capture_thread_main(void *arg) {
     pthread_mutex_unlock(&cap->mb_mu);
 
     if (pthread_create(&cap->worker_thread, NULL, worker_main, cap) != 0) {
+        dri3_destroy(&x11, dpy, &cap->dri3);
         shm_destroy(&x11, dpy, &shm);
         x11.XCloseDisplay(dpy);
         if (owns_x11) tr_x11_unload(&x11);
@@ -753,16 +1190,87 @@ static void *capture_thread_main(void *arg) {
 
     while (!atomic_load(&cap->stop_req)) {
         int64_t now = mono_us();
+        /* Handle mode switches before next_cap_us so disable_dmabuf() never emits
+         * a stale dmabuf settle frame at low target_fps. */
+        if (use_dri3 && (atomic_load(&cap->dmabuf_disabled) ||
+                         atomic_load(&cap->force_xgetimage))) {
+            wait_worker_idle(cap);
+            has_any_frame = false;
+            settle_remaining = 0;
+            dri3_destroy(&x11, dpy, &cap->dri3);
+            use_dri3 = false;
+            if (!atomic_load(&cap->force_xgetimage)) {
+                use_shm = shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+            }
+            next_cap_us = now;
+        }
+        if (use_shm && atomic_load(&cap->force_xgetimage)) {
+            shm_destroy(&x11, dpy, &shm);
+            use_shm = false;
+        }
         if (now >= next_cap_us) {
             bool got = false;
             bool unsupported_fmt = false;
             bool geom_rebuilt = false;
 
-            if (use_shm && atomic_load(&cap->force_xgetimage)) {
-                shm_destroy(&x11, dpy, &shm);
-                use_shm = false;
+            if (use_dri3) {
+                x11_dri3_slot_t *ds = &cap->dri3.slots[cap_idx];
+                uint64_t err_before = tr_x11_error_count();
+                int copy_rc = x11.XCopyArea(dpy, root, ds->pixmap, cap->dri3.gc,
+                                            target.x, target.y,
+                                            (unsigned int)target.width,
+                                            (unsigned int)target.height, 0, 0);
+                int sync_rc = x11.XSync(dpy, 0);
+                if (copy_rc != 0 && sync_rc != 0 && tr_x11_error_count() == err_before) {
+                    if (atomic_load(&cap->show_cursor) && use_xfixes &&
+                        cap->dri3.has_xrender) {
+                        dri3_composite_cursor(&x11, dpy, &cap->dri3, ds, &target);
+                    }
+                    got = true;
+                } else {
+                    bool changed = false;
+                    wait_worker_idle(cap);
+                    has_any_frame = false;
+                    dri3_destroy(&x11, dpy, &cap->dri3);
+                    use_dri3 = false;
+                    if (reprobe_display_target(&x11, dpy, cap->display_id, &target, &changed) &&
+                        changed) {
+                        geom_churn++;
+                        if (geom_churn <= 2 || now - last_err_log_us >= 5000000LL) {
+                            fprintf(stderr, "[capture-x11] display geometry changed to %dx%d+%d+%d\n",
+                                    target.width, target.height, target.x, target.y);
+                            last_err_log_us = now;
+                        }
+                        if (!atomic_load(&cap->dmabuf_disabled) &&
+                            !atomic_load(&cap->force_xgetimage)) {
+                            use_dri3 = dri3_init(&x11, dpy, scr, root, target.x, target.y,
+                                                 target.width, target.height, &cap->dri3);
+                        }
+                        if (!use_dri3 && !atomic_load(&cap->force_xgetimage)) {
+                            use_shm = shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        }
+                        last_reprobe_us = 0;
+                        fail_streak = 0;
+                        if (geom_churn <= 1) {
+                            next_cap_us = now;
+                            geom_rebuilt = true;
+                        } else {
+                            int mult = geom_churn - 1;
+                            if (mult > 10) mult = 10;
+                            next_cap_us = now + (int64_t)mult * 50000LL;
+                        }
+                    } else if (!atomic_load(&cap->force_xgetimage)) {
+                        use_shm = shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        if (use_shm) {
+                            geom_rebuilt = true;
+                        }
+                    }
+                }
             }
-            if (use_shm) {
+            if (geom_rebuilt) {
+                continue;
+            }
+            if (!got && use_shm) {
                 uint64_t err_before = tr_x11_error_count();
                 Bool ok = x11.XShmGetImage(dpy, root, shm.img, target.x, target.y, TR_X11_ALL_PLANES);
                 if (ok && tr_x11_error_count() == err_before) {
@@ -802,7 +1310,7 @@ static void *capture_thread_main(void *arg) {
             if (geom_rebuilt) {
                 continue;
             }
-            if (!got && !unsupported_fmt && !use_shm && next_cap_us <= now) {
+            if (!got && !unsupported_fmt && !use_dri3 && !use_shm && next_cap_us <= now) {
                 XImage *img = x11.XGetImage(dpy, root, target.x, target.y,
                                             (unsigned int)target.width, (unsigned int)target.height,
                                             TR_X11_ALL_PLANES, TR_X11_ZPIXMAP);
@@ -831,7 +1339,7 @@ static void *capture_thread_main(void *arg) {
                 fail_streak = 0;
                 geom_churn = 0;
                 last_reprobe_us = 0;
-                if (atomic_load(&cap->show_cursor) && use_xfixes) {
+                if (!use_dri3 && atomic_load(&cap->show_cursor) && use_xfixes) {
                     XFixesCursorImage *cur = x11.XFixesGetCursorImage(dpy);
                     if (cur && cur->pixels) {
                         x11_slot_t *s = &cap->slots[cap_idx];
@@ -851,6 +1359,7 @@ static void *capture_thread_main(void *arg) {
                 cap->mb_pts_us = t_ready;
                 cap->mb_has_frame = true;
                 cap->mb_has_new = true;
+                cap->mb_is_dmabuf = use_dri3;
                 cap->mb_is_settle = false;
                 int next_idx = cap_idx;
                 for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
@@ -866,7 +1375,11 @@ static void *capture_thread_main(void *arg) {
                 has_any_frame = true;
                 last_emit_us = t_ready;
                 settle_remaining = TR_X11_SETTLE_STEPS;
-                next_cap_us = t_ready + interval_us;
+                if (next_cap_us > 0 && t_ready - next_cap_us < interval_us) {
+                    next_cap_us += interval_us;
+                } else {
+                    next_cap_us = t_ready + interval_us;
+                }
             } else {
                 fail_streak++;
                 if (last_err_log_us == 0 || now - last_err_log_us >= 5000000LL) {
@@ -888,9 +1401,22 @@ static void *capture_thread_main(void *arg) {
                                     target.width, target.height, target.x, target.y);
                             last_err_log_us = now;
                         }
+                        if (use_dri3) {
+                            wait_worker_idle(cap);
+                            has_any_frame = false;
+                            dri3_destroy(&x11, dpy, &cap->dri3);
+                            use_dri3 = false;
+                        }
                         shm_destroy(&x11, dpy, &shm);
-                        use_shm = !atomic_load(&cap->force_xgetimage) &&
-                                  shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        use_shm = false;
+                        if (!atomic_load(&cap->dmabuf_disabled) &&
+                            !atomic_load(&cap->force_xgetimage)) {
+                            use_dri3 = dri3_init(&x11, dpy, scr, root, target.x, target.y,
+                                                 target.width, target.height, &cap->dri3);
+                        }
+                        if (!use_dri3 && !atomic_load(&cap->force_xgetimage)) {
+                            use_shm = shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        }
                         fail_streak = 0;
                         last_reprobe_us = 0;
                         if (geom_churn <= 1) {
@@ -945,8 +1471,9 @@ static void *capture_thread_main(void *arg) {
         struct pollfd pfd = {.fd = cap->wake_fd, .events = POLLIN, .revents = 0};
         if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
             uint64_t v = 0;
-            ssize_t ign = read(cap->wake_fd, &v, sizeof(v));
-            (void)ign;
+            if (read(cap->wake_fd, &v, sizeof(v)) < 0) {
+                /* ignore spurious wake */
+            }
         }
 
         if (atomic_exchange(&cap->settle_req, false)) {
@@ -956,6 +1483,7 @@ static void *capture_thread_main(void *arg) {
     }
 
     stop_worker(cap);
+    dri3_destroy(&x11, dpy, &cap->dri3);
     shm_destroy(&x11, dpy, &shm);
     x11.XCloseDisplay(dpy);
     if (owns_x11) tr_x11_unload(&x11);
@@ -966,8 +1494,9 @@ static void *capture_thread_main(void *arg) {
 static void wake_thread(tr_capture_x11_t *cap) {
     if (cap && cap->wake_fd >= 0) {
         uint64_t one = 1;
-        ssize_t ign = write(cap->wake_fd, &one, sizeof(one));
-        (void)ign;
+        if (write(cap->wake_fd, &one, sizeof(one)) < 0) {
+            /* best effort wakeup */
+        }
     }
 }
 
@@ -979,6 +1508,9 @@ tr_capture_x11_t *tr_capture_x11_create(const char *display_id, int target_fps,
     tr_capture_x11_t *cap = (tr_capture_x11_t *)calloc(1, sizeof(*cap));
     if (!cap) {
         return NULL;
+    }
+    for (int i = 0; i < TR_X11_BUF_SLOTS; i++) {
+        cap->dri3.slots[i].dmabuf_fd = -1;
     }
     cap->mb_idx = -1;
     cap->worker_idx = -1;
@@ -1001,6 +1533,7 @@ tr_capture_x11_t *tr_capture_x11_create(const char *display_id, int target_fps,
     atomic_init(&cap->stop_req, false);
     atomic_init(&cap->settle_req, false);
     atomic_init(&cap->show_cursor, false);
+    atomic_init(&cap->dmabuf_disabled, false);
     atomic_init(&cap->force_xgetimage, false);
     return cap;
 }
@@ -1050,7 +1583,9 @@ void tr_capture_x11_set_show_cursor(tr_capture_x11_t *cap, bool show) {
 }
 
 void tr_capture_x11_disable_dmabuf(tr_capture_x11_t *cap) {
-    (void)cap;
+    if (!cap) return;
+    atomic_store(&cap->dmabuf_disabled, true);
+    wake_thread(cap);
 }
 
 void tr_capture_x11_request_settle(tr_capture_x11_t *cap) {

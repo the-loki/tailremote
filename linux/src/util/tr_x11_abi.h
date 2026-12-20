@@ -15,6 +15,8 @@ extern "C" {
  *   - libXfixes.so.3 (optional: cursor image)
  *   - libXrandr.so.2 (optional: multi-monitor enumeration)
  *   - libXtst.so.6   (optional: XTest input injection)
+ *   - libX11-xcb.so.1 + libxcb-dri3.so.0 (optional: DRI3 DMA-BUF zero-copy capture)
+ *   - libXrender.so.1 (optional: GPU cursor compositing)
  *
  * Keeps builds and packages free of hard X11 compile/runtime dependencies.
  */
@@ -23,10 +25,14 @@ struct _XDisplay;
 struct _XScreen;
 struct _XGC;
 struct _XImage;
+struct _XRenderPictureAttributes;
+struct xcb_connection_t;
 
 typedef struct _XDisplay Display;
 typedef struct _XScreen Screen;
 typedef struct _XGC *GC;
+typedef struct _XRenderPictureAttributes XRenderPictureAttributes;
+typedef struct xcb_connection_t xcb_connection_t;
 
 typedef unsigned long XID;
 typedef unsigned long VisualID;
@@ -43,10 +49,13 @@ typedef XID Drawable;
 typedef XID Pixmap;
 typedef XID Cursor;
 typedef XID Colormap;
+typedef XID PictFormat;
+typedef XID Picture;
 typedef XID ShmSeg;
 typedef XID RROutput;
 typedef XID RRCrtc;
 typedef XID RRMode;
+typedef uint32_t xcb_pixmap_t;
 
 typedef unsigned short tr_x11_card16_t;
 typedef unsigned short tr_x11_conn_t;
@@ -85,6 +94,9 @@ enum {
     TR_X11_XC_LEFT_PTR        = 68,
     TR_X11_XC_XTERM           = 152,
     TR_X11_QUEUED_AFTER_READING = 1,
+    TR_X11_INCLUDE_INFERIORS  = 1,
+    TR_X11_PICT_STANDARD_ARGB32 = 0,
+    TR_X11_PICT_OP_OVER       = 3,
 };
 
 enum {
@@ -524,6 +536,68 @@ typedef struct {
     RROutput *possible;
 } XRRCrtcInfo;
 
+typedef struct {
+    unsigned int sequence;
+} xcb_dri3_query_version_cookie_t;
+
+typedef struct {
+    uint8_t response_type;
+    uint8_t pad0;
+    uint16_t sequence;
+    uint32_t length;
+    uint32_t major_version;
+    uint32_t minor_version;
+} xcb_dri3_query_version_reply_t;
+
+typedef struct {
+    unsigned int sequence;
+} xcb_dri3_buffers_from_pixmap_cookie_t;
+
+typedef struct {
+    uint8_t response_type;
+    uint8_t nfd;
+    uint16_t sequence;
+    uint32_t length;
+    uint16_t width;
+    uint16_t height;
+    uint8_t pad0[4];
+    uint64_t modifier;
+    uint8_t depth;
+    uint8_t bpp;
+    uint8_t pad1[6];
+} xcb_dri3_buffers_from_pixmap_reply_t;
+
+typedef struct {
+    uint8_t response_type;
+    uint8_t error_code;
+    uint16_t sequence;
+    uint32_t resource_id;
+    uint16_t minor_code;
+    uint8_t major_code;
+    uint8_t pad0;
+    uint32_t pad[5];
+    uint32_t full_sequence;
+} xcb_generic_error_t;
+
+typedef struct {
+    short red;
+    short redMask;
+    short green;
+    short greenMask;
+    short blue;
+    short blueMask;
+    short alpha;
+    short alphaMask;
+} XRenderDirectFormat;
+
+typedef struct {
+    PictFormat id;
+    int type;
+    int depth;
+    XRenderDirectFormat direct;
+    Colormap colormap;
+} XRenderPictFormat;
+
 typedef int (*tr_x11_error_handler_t)(Display *, XErrorEvent *);
 
 typedef struct {
@@ -532,12 +606,17 @@ typedef struct {
     void *xfixes_so;
     void *xrandr_so;
     void *xtst_so;
+    void *x11_xcb_so;
+    void *xcb_dri3_so;
+    void *xrender_so;
 
     bool has_shm;
     bool has_dpms;
     bool has_xfixes;
     bool has_xrandr;
     bool has_xtst;
+    bool has_dri3;
+    bool has_xrender;
 
     /* libX11.so.6 */
     Status (*XInitThreads)(void);
@@ -615,6 +694,15 @@ typedef struct {
     int (*XFreeCursor)(Display *dpy, Cursor cursor);
     GC (*XCreateGC)(Display *dpy, Drawable d, unsigned long valuemask, void *values);
     int (*XFreeGC)(Display *dpy, GC gc);
+    int (*XSetSubwindowMode)(Display *dpy, GC gc, int subwindow_mode);
+    Bool (*XQueryExtension)(Display *dpy, const char *name, int *major_opcode,
+                            int *first_event, int *first_error);
+    Pixmap (*XCreatePixmap)(Display *dpy, Drawable d, unsigned int width,
+                            unsigned int height, unsigned int depth);
+    int (*XFreePixmap)(Display *dpy, Pixmap pixmap);
+    int (*XCopyArea)(Display *dpy, Drawable src, Drawable dest, GC gc,
+                     int src_x, int src_y, unsigned int width, unsigned int height,
+                     int dest_x, int dest_y);
 
     XImage *(*XGetImage)(Display *dpy, Drawable d, int x, int y, unsigned int width,
                          unsigned int height, unsigned long plane_mask, int format);
@@ -686,6 +774,36 @@ typedef struct {
     int (*XTestFakeMotionEvent)(Display *dpy, int screen, int x, int y, unsigned long delay);
     int (*XTestFakeRelativeMotionEvent)(Display *dpy, int x, int y, unsigned long delay);
     int (*XTestGrabControl)(Display *dpy, Bool impervious);
+
+    /* libX11-xcb.so.1 + libxcb-dri3.so.0 */
+    xcb_connection_t *(*XGetXCBConnection)(Display *dpy);
+    xcb_dri3_query_version_cookie_t (*xcb_dri3_query_version)(
+        xcb_connection_t *c, uint32_t major, uint32_t minor);
+    xcb_dri3_query_version_reply_t *(*xcb_dri3_query_version_reply)(
+        xcb_connection_t *c, xcb_dri3_query_version_cookie_t cookie, xcb_generic_error_t **e);
+    xcb_dri3_buffers_from_pixmap_cookie_t (*xcb_dri3_buffers_from_pixmap)(
+        xcb_connection_t *c, xcb_pixmap_t pixmap);
+    xcb_dri3_buffers_from_pixmap_reply_t *(*xcb_dri3_buffers_from_pixmap_reply)(
+        xcb_connection_t *c, xcb_dri3_buffers_from_pixmap_cookie_t cookie, xcb_generic_error_t **e);
+    uint32_t *(*xcb_dri3_buffers_from_pixmap_strides)(
+        const xcb_dri3_buffers_from_pixmap_reply_t *reply);
+    uint32_t *(*xcb_dri3_buffers_from_pixmap_offsets)(
+        const xcb_dri3_buffers_from_pixmap_reply_t *reply);
+    int *(*xcb_dri3_buffers_from_pixmap_reply_fds)(
+        xcb_connection_t *c, xcb_dri3_buffers_from_pixmap_reply_t *reply);
+
+    /* libXrender.so.1 */
+    Bool (*XRenderQueryExtension)(Display *dpy, int *event_base, int *error_base);
+    XRenderPictFormat *(*XRenderFindVisualFormat)(Display *dpy, const Visual *visual);
+    XRenderPictFormat *(*XRenderFindStandardFormat)(Display *dpy, int format);
+    Picture (*XRenderCreatePicture)(Display *dpy, Drawable drawable,
+                                    const XRenderPictFormat *format,
+                                    unsigned long valuemask,
+                                    const XRenderPictureAttributes *attributes);
+    void (*XRenderFreePicture)(Display *dpy, Picture picture);
+    void (*XRenderComposite)(Display *dpy, int op, Picture src, Picture mask, Picture dst,
+                             int src_x, int src_y, int mask_x, int mask_y,
+                             int dst_x, int dst_y, unsigned int width, unsigned int height);
 } tr_x11_libs_t;
 
 /* Loads libX11.so.6 (required) and optional extension libraries independently.

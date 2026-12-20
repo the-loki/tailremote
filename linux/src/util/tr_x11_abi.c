@@ -6,22 +6,21 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
-#include <stdatomic.h>
 #include <string.h>
 
 static pthread_mutex_t g_x11_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_x11_threads_inited = false;
 static bool g_x11_err_handler_installed = false;
 
-static atomic_uint_fast64_t g_x11_err_count = 0;
-static atomic_uchar g_x11_last_err_code = 0;
+static _Thread_local uint64_t g_x11_err_count = 0;
+static _Thread_local unsigned char g_x11_last_err_code = 0;
 
 static int x11_nonfatal_error_handler(Display *dpy, XErrorEvent *ev) {
     (void)dpy;
     if (ev) {
-        atomic_store(&g_x11_last_err_code, ev->error_code);
+        g_x11_last_err_code = ev->error_code;
     }
-    atomic_fetch_add(&g_x11_err_count, 1);
+    g_x11_err_count++;
     return 0;
 }
 
@@ -55,7 +54,10 @@ bool tr_x11_load(tr_x11_libs_t *libs) {
     }
     memset(libs, 0, sizeof(*libs));
 
-    libs->x11_so = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+    /* Pin libX11 once loaded: XInitThreads() and XSetErrorHandler() mutate
+     * irreversible process-global state inside libX11.so.6, so unmapping and
+     * reloading it would leave our static init flags stale and lose the handler. */
+    libs->x11_so = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
     if (!libs->x11_so) {
         return false;
     }
@@ -234,9 +236,9 @@ void tr_x11_install_error_handler(const tr_x11_libs_t *libs) {
 }
 
 uint64_t tr_x11_error_count(void) {
-    return (uint64_t)atomic_load(&g_x11_err_count);
+    return g_x11_err_count;
 }
 
 unsigned char tr_x11_last_error_code(void) {
-    return atomic_load(&g_x11_last_err_code);
+    return g_x11_last_err_code;
 }

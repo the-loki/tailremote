@@ -659,7 +659,11 @@ bool tr_x11_load(tr_x11_libs_t *libs);
 void tr_x11_unload(tr_x11_libs_t *libs);
 
 /* Installs a shared process-wide non-fatal XSetErrorHandler so BadWindow,
- * BadDrawable, BadAccess, BadMatch do not abort the host process. */
+ * BadDrawable, BadAccess, BadMatch do not abort the host process.
+ * libX11.so.6 is pinned with RTLD_NODELETE so XInitThreads() and the handler
+ * remain valid across repeated tr_x11_load()/tr_x11_unload() cycles.
+ * Error count and code are thread-local (Xlib invokes the handler synchronously
+ * on the calling thread), so concurrent threads cannot clobber each other. */
 void tr_x11_install_error_handler(const tr_x11_libs_t *libs);
 uint64_t tr_x11_error_count(void);
 unsigned char tr_x11_last_error_code(void);

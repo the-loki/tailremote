@@ -3,13 +3,21 @@
 #include "tr_input_keymap.h"
 #include "util/tr_x11_abi.h"
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -34,6 +42,12 @@ int tr_capture_x11_list_displays(tr_display_t *out, int max_out) {
     int n = g_mock_disp_count < max_out ? g_mock_disp_count : max_out;
     for (int i = 0; i < n; ++i) out[i] = g_mock_disps[i];
     return n;
+}
+
+int tr_capture_x11_list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
+                                         tr_display_t *out, int max_out) {
+    if (!x11 || !dpy) return -1;
+    return tr_capture_x11_list_displays(out, max_out);
 }
 
 bool tr_x11_clip_rect_to_root(tr_x11_rect_t rect, int32_t root_w, int32_t root_h,
@@ -503,11 +517,188 @@ static void test_xvfb_xtest_roundtrip(void) {
     tr_x11_unload(&libs);
 }
 
+struct x11_spy_proxy {
+    int listen_fd;
+    char target_unix_path[108];
+    atomic_bool stop;
+    atomic_int accepts;
+};
+
+struct x11_spy_conn {
+    int a_fd;
+    int b_fd;
+    atomic_bool *stop;
+};
+
+static void *x11_spy_relay_thread(void *arg) {
+    struct x11_spy_conn *c = (struct x11_spy_conn *)arg;
+    uint8_t buf[8192];
+    struct pollfd pfds[2] = {
+        { .fd = c->a_fd, .events = POLLIN, .revents = 0 },
+        { .fd = c->b_fd, .events = POLLIN, .revents = 0 },
+    };
+    while (!atomic_load(c->stop)) {
+        int pr = poll(pfds, 2, 20);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        bool done = false;
+        for (int i = 0; i < 2; ++i) {
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t n = read(pfds[i].fd, buf, sizeof(buf));
+                if (n <= 0) {
+                    done = true;
+                    break;
+                }
+                int dst = (i == 0) ? c->b_fd : c->a_fd;
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = send(dst, buf + off, (size_t)(n - off), MSG_NOSIGNAL);
+                    if (w < 0) {
+                        if (errno == EINTR) continue;
+                        done = true;
+                        break;
+                    }
+                    off += w;
+                }
+                if (done) break;
+            }
+        }
+        if (done) break;
+    }
+    close(c->a_fd);
+    close(c->b_fd);
+    free(c);
+    return NULL;
+}
+
+static void *x11_spy_accept_thread(void *arg) {
+    struct x11_spy_proxy *p = (struct x11_spy_proxy *)arg;
+    pthread_t workers[16];
+    int nworkers = 0;
+    while (!atomic_load(&p->stop)) {
+        struct pollfd pfd = { .fd = p->listen_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 20);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+        int client = accept(p->listen_fd, NULL, NULL);
+        if (client < 0) continue;
+        atomic_fetch_add(&p->accepts, 1);
+
+        int upstream = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (upstream < 0) {
+            close(client);
+            continue;
+        }
+        struct sockaddr_un un;
+        memset(&un, 0, sizeof(un));
+        un.sun_family = AF_UNIX;
+        snprintf(un.sun_path, sizeof(un.sun_path), "%s", p->target_unix_path);
+        if (connect(upstream, (struct sockaddr *)&un, sizeof(un)) != 0) {
+            close(upstream);
+            close(client);
+            continue;
+        }
+        struct x11_spy_conn *c = (struct x11_spy_conn *)calloc(1, sizeof(*c));
+        if (!c || nworkers >= 16) {
+            free(c);
+            close(upstream);
+            close(client);
+            continue;
+        }
+        c->a_fd = client;
+        c->b_fd = upstream;
+        c->stop = &p->stop;
+        if (pthread_create(&workers[nworkers], NULL, x11_spy_relay_thread, c) == 0) {
+            ++nworkers;
+        } else {
+            close(upstream);
+            close(client);
+            free(c);
+        }
+    }
+    for (int i = 0; i < nworkers; ++i) {
+        pthread_join(workers[i], NULL);
+    }
+    return NULL;
+}
+
+static void test_no_reconnect_on_display_refresh(void) {
+    const char *env_dpy = getenv("DISPLAY");
+    if (!env_dpy || env_dpy[0] != ':') {
+        return;
+    }
+    int disp_num = atoi(env_dpy + 1);
+    if (disp_num < 0) {
+        return;
+    }
+    struct x11_spy_proxy proxy;
+    memset(&proxy, 0, sizeof(proxy));
+    snprintf(proxy.target_unix_path, sizeof(proxy.target_unix_path),
+             "/tmp/.X11-unix/X%d", disp_num);
+    if (access(proxy.target_unix_path, F_OK) != 0) {
+        return;
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) return;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int proxy_disp = -1;
+    for (int cand = 90; cand <= 120; ++cand) {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons((uint16_t)(6000 + cand));
+        if (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            proxy_disp = cand;
+            break;
+        }
+    }
+    if (proxy_disp < 0 || listen(lfd, 8) != 0) {
+        close(lfd);
+        return;
+    }
+    proxy.listen_fd = lfd;
+    atomic_init(&proxy.stop, false);
+    atomic_init(&proxy.accepts, 0);
+
+    pthread_t thr;
+    CHECK(pthread_create(&thr, NULL, x11_spy_accept_thread, &proxy) == 0);
+
+    char saved_dpy[64];
+    snprintf(saved_dpy, sizeof(saved_dpy), "%s", env_dpy);
+    char proxy_dpy[32];
+    snprintf(proxy_dpy, sizeof(proxy_dpy), "127.0.0.1:%d", proxy_disp);
+    CHECK(setenv("DISPLAY", proxy_dpy, 1) == 0);
+
+    tr_input_x11_t *in = tr_input_x11_create(NULL);
+    CHECK(in != NULL);
+    CHECK(atomic_load(&proxy.accepts) == 1);
+
+    /* Repeated set_output and cross-second pointer moves must reuse in->dpy */
+    tr_input_x11_set_output(in, NULL);
+    tr_input_x11_set_output(in, "NONEXISTENT");
+    tr_input_x11_mouse_move(in, 0.3, 0.4);
+    sleep_ms(1050);
+    tr_input_x11_mouse_move(in, 0.6, 0.7);
+    CHECK(atomic_load(&proxy.accepts) == 1);
+
+    tr_input_x11_destroy(in);
+    CHECK(setenv("DISPLAY", saved_dpy, 1) == 0);
+    atomic_store(&proxy.stop, true);
+    pthread_join(thr, NULL);
+    close(lfd);
+}
+
 int main(void) {
     test_pure_mappings();
     test_wheel_ticks();
     test_hint_mods_and_altgr_suppression();
     test_xvfb_xtest_roundtrip();
+    test_no_reconnect_on_display_refresh();
     printf("test_x11_input: %d checks passed\n", g_checks);
     return 0;
 }

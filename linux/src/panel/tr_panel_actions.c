@@ -12,6 +12,12 @@ enum {
     TR_CLIP_TIMEOUT_MS = 2000,
 };
 
+static const char *clipboard_missing_hint(void) {
+    return (tr_display_backend_get() == TR_BACKEND_X11)
+        ? "Install xclip or xsel to copy"
+        : "Install wl-clipboard to copy";
+}
+
 void tr_panel_show_toast(tr_wl_panel_t *p, const char *msg, int64_t duration_ms) {
     snprintf(p->state.toast_text, sizeof(p->state.toast_text), "%s", msg);
     p->state.toast_until_ms = tr_panel_monotonic_ms() + duration_ms;
@@ -207,7 +213,7 @@ static void action_ai_fix(tr_wl_panel_t *p) {
     pid_t helper_pid = -1;
     (void)tr_omarchy_launch_ai_fix_async(prompt, cli, sizeof(cli), &copy_pid, &helper_pid);
     if (copy_pid <= 0 && helper_pid <= 0) {
-        tr_panel_show_toast(p, "Install wl-clipboard to copy", 2400);
+        tr_panel_show_toast(p, clipboard_missing_hint(), 2400);
         return;
     }
 
@@ -237,7 +243,7 @@ void tr_panel_action_copy_url(tr_wl_panel_t *p) {
     if (pid > 0) {
         panel_track_clip_copy(p, pid, TR_CLIP_OP_SHARE_URL, 0, NULL);
     } else {
-        tr_panel_show_toast(p, "Install wl-clipboard to copy", 2200);
+        tr_panel_show_toast(p, clipboard_missing_hint(), 2200);
     }
 }
 
@@ -250,7 +256,7 @@ void tr_panel_action_copy_direct_url(tr_wl_panel_t *p) {
     if (pid > 0) {
         panel_track_clip_copy(p, pid, TR_CLIP_OP_DIRECT_URL, 0, NULL);
     } else {
-        tr_panel_show_toast(p, "Install wl-clipboard to copy", 2200);
+        tr_panel_show_toast(p, clipboard_missing_hint(), 2200);
     }
 }
 
@@ -387,7 +393,7 @@ static void *update_launch_worker(void *arg) {
         } else if (tr_omarchy_copy_text(cmd)) {
             snprintf(toast, sizeof(toast), "Copied update command");
         } else {
-            snprintf(toast, sizeof(toast), "Install wl-clipboard to copy");
+            snprintf(toast, sizeof(toast), "%s", clipboard_missing_hint());
         }
     }
 
@@ -470,7 +476,7 @@ static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
     if (pid > 0) {
         panel_track_clip_copy(p, pid, TR_CLIP_OP_PEER_URL, 0, peer->id);
     } else {
-        tr_panel_show_toast(p, "Install wl-clipboard to copy", 2200);
+        tr_panel_show_toast(p, clipboard_missing_hint(), 2200);
     }
 }
 

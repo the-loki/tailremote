@@ -209,8 +209,8 @@ static int32_t mode_refresh_hz(const XRRScreenResources *res, RRMode mode) {
     return 60;
 }
 
-static int list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
-                                tr_display_t *out, int max_out) {
+int tr_capture_x11_list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
+                                         tr_display_t *out, int max_out) {
     if (!x11 || !dpy || !out || max_out <= 0) {
         return -1;
     }
@@ -308,7 +308,7 @@ int tr_capture_x11_list_displays(tr_display_t *out, int max_out) {
         tr_x11_unload(&x11);
         return -1;
     }
-    int n = list_displays_on_dpy(&x11, dpy, out, max_out);
+    int n = tr_capture_x11_list_displays_on_dpy(&x11, dpy, out, max_out);
     x11.XCloseDisplay(dpy);
     tr_x11_unload(&x11);
     return n;
@@ -542,7 +542,7 @@ static void *capture_thread_main(void *arg) {
     int scr = x11.XDefaultScreen(dpy);
     Window root = x11.XRootWindow(dpy, scr);
     tr_display_t disps[TR_X11_MAX_OUTPUTS];
-    int ndisps = list_displays_on_dpy(&x11, dpy, disps, TR_X11_MAX_OUTPUTS);
+    int ndisps = tr_capture_x11_list_displays_on_dpy(&x11, dpy, disps, TR_X11_MAX_OUTPUTS);
     int sel = tr_x11_select_display(disps, ndisps, cap->display_id);
     if (sel < 0) {
         x11.XCloseDisplay(dpy);

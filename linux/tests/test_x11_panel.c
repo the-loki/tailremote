@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "panel/tr_panel_internal.h"
 #include "panel/tr_panel_view.h"
 #include "panel/tr_panel_x11.h"
 #include "util/tr_display_backend.h"
@@ -327,7 +328,42 @@ static void test_xvfb_panel_lifecycle(void) {
     tr_x11_unload(&x11);
 }
 
+static void test_clipboard_missing_toast_by_backend(void) {
+    const char *orig_path = getenv("PATH");
+    char saved_path[4096] = {0};
+    if (orig_path) snprintf(saved_path, sizeof(saved_path), "%s", orig_path);
+    CHECK(setenv("PATH", "/nonexistent", 1) == 0);
+
+    tr_wl_panel_t p;
+    memset(&p, 0, sizeof(p));
+    snprintf(p.state.url, sizeof(p.state.url), "https://host.ts.net:7443");
+    snprintf(p.state.direct_url, sizeof(p.state.direct_url), "http://192.168.1.2:7444/t/ABC123");
+
+    tr_display_backend_set_override(TR_BACKEND_X11);
+    tr_panel_action_copy_url(&p);
+    CHECK(strcmp(p.state.toast_text, "Install xclip or xsel to copy") == 0);
+    p.state.toast_text[0] = '\0';
+    tr_panel_action_copy_direct_url(&p);
+    CHECK(strcmp(p.state.toast_text, "Install xclip or xsel to copy") == 0);
+
+    tr_display_backend_set_override(TR_BACKEND_WAYLAND);
+    p.state.toast_text[0] = '\0';
+    tr_panel_action_copy_url(&p);
+    CHECK(strcmp(p.state.toast_text, "Install wl-clipboard to copy") == 0);
+    p.state.toast_text[0] = '\0';
+    tr_panel_action_copy_direct_url(&p);
+    CHECK(strcmp(p.state.toast_text, "Install wl-clipboard to copy") == 0);
+
+    tr_display_backend_set_override(TR_BACKEND_NONE);
+    if (saved_path[0]) {
+        CHECK(setenv("PATH", saved_path, 1) == 0);
+    } else {
+        unsetenv("PATH");
+    }
+}
+
 int main(void) {
+    test_clipboard_missing_toast_by_backend();
     test_missing_display_fails_cleanly();
     test_xvfb_panel_lifecycle();
     printf("test_x11_panel: PASS\n");

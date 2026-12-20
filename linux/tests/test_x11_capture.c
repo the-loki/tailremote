@@ -324,6 +324,72 @@ static void run_capture_mode_test(bool force_xgetimage) {
     pthread_mutex_destroy(&probe.mu);
 }
 
+static void *bad_window_worker(void *arg) {
+    (void)arg;
+    tr_x11_libs_t x11;
+    CHECK(tr_x11_load(&x11));
+    tr_x11_install_error_handler(&x11);
+    Display *dpy = x11.XOpenDisplay(NULL);
+    CHECK(dpy != NULL);
+    uint64_t before = tr_x11_error_count();
+    XWindowAttributes attr;
+    memset(&attr, 0, sizeof(attr));
+    (void)x11.XGetWindowAttributes(dpy, (Window)0xDEADBEEFUL, &attr);
+    x11.XSync(dpy, 0);
+    CHECK(tr_x11_error_count() == before + 1);
+    CHECK(tr_x11_last_error_code() == TR_X11_BAD_WINDOW);
+    x11.XCloseDisplay(dpy);
+    tr_x11_unload(&x11);
+    return NULL;
+}
+
+static void test_x11_error_isolation_and_reload(const tr_x11_libs_t *x11, Display *dpy) {
+    /* 1. Cross-thread BadWindow must not bump this thread's error count/code */
+    uint64_t main_before = tr_x11_error_count();
+    unsigned char code_before = tr_x11_last_error_code();
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, bad_window_worker, NULL) == 0);
+    CHECK(pthread_join(th, NULL) == 0);
+    CHECK(tr_x11_error_count() == main_before);
+    CHECK(tr_x11_last_error_code() == code_before);
+
+    /* 2. tr_capture_x11_list_displays_on_dpy reuses caller Display* safely */
+    tr_display_t disps[8];
+    CHECK(tr_capture_x11_list_displays_on_dpy(NULL, dpy, disps, 8) == -1);
+    CHECK(tr_capture_x11_list_displays_on_dpy(x11, NULL, disps, 8) == -1);
+    CHECK(tr_capture_x11_list_displays_on_dpy(x11, dpy, NULL, 8) == -1);
+    CHECK(tr_capture_x11_list_displays_on_dpy(x11, dpy, disps, 0) == -1);
+    int n = tr_capture_x11_list_displays_on_dpy(x11, dpy, disps, 8);
+    CHECK(n >= 1);
+    int primary_count = 0;
+    for (int i = 0; i < n; i++) {
+        CHECK(disps[i].id[0] != '\0');
+        CHECK(disps[i].x >= 0 && disps[i].y >= 0);
+        CHECK(disps[i].x + disps[i].width <= 1280);
+        CHECK(disps[i].y + disps[i].height <= 720);
+        if (disps[i].primary) primary_count++;
+    }
+    CHECK(primary_count >= 1);
+
+    /* 3. Repeated load/unload cycles keep threads + non-fatal error handler valid */
+    for (int i = 0; i < 3; i++) {
+        tr_x11_libs_t tmp;
+        CHECK(tr_x11_load(&tmp));
+        tr_x11_install_error_handler(&tmp);
+        Display *td = tmp.XOpenDisplay(NULL);
+        CHECK(td != NULL);
+        uint64_t eb = tr_x11_error_count();
+        XWindowAttributes attr;
+        memset(&attr, 0, sizeof(attr));
+        (void)tmp.XGetWindowAttributes(td, (Window)0xDEADBEEFUL, &attr);
+        tmp.XSync(td, 0);
+        CHECK(tr_x11_error_count() == eb + 1);
+        CHECK(tr_x11_last_error_code() == TR_X11_BAD_WINDOW);
+        tmp.XCloseDisplay(td);
+        tr_x11_unload(&tmp);
+    }
+}
+
 static void test_xvfb_capture_live(void) {
     const char *dpy_env = getenv("DISPLAY");
     const char *req_env = getenv("TR_REQUIRE_X11_TESTS");
@@ -397,6 +463,7 @@ static void test_xvfb_capture_live(void) {
 
     run_capture_mode_test(false); /* XShm path */
     run_capture_mode_test(true);  /* XGetImage fallback path */
+    test_x11_error_isolation_and_reload(&x11, dpy);
 
     x11.XDestroyWindow(dpy, win);
     x11.XCloseDisplay(dpy);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tr_capture.h"
+#include "util/tr_x11_abi.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -40,6 +41,10 @@ void tr_x11_composite_cursor_argb(uint8_t *dst, uint32_t dst_w, uint32_t dst_h,
                                   uint32_t cur_w, uint32_t cur_h,
                                   int32_t cur_x, int32_t cur_y,
                                   int32_t hot_x, int32_t hot_y);
+
+/* Enumerate displays on an existing X11 connection (zero extra open/close). */
+int tr_capture_x11_list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
+                                         tr_display_t *out, int max_out);
 
 int tr_capture_x11_list_displays(tr_display_t *out, int max_out);
 int tr_capture_x11_ensure_headless(int width, int height, int fps, float scale,

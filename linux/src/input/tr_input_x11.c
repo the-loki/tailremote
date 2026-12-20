@@ -324,7 +324,8 @@ static void refresh_display_rect_locked(tr_input_x11_t *in) {
     in->cached_disp.height = rh > 0 ? rh : 1;
 
     tr_display_t disps[TR_X11_MAX_DISPLAYS];
-    const int count = tr_capture_x11_list_displays(disps, TR_X11_MAX_DISPLAYS);
+    const int count = tr_capture_x11_list_displays_on_dpy(&in->libs, in->dpy,
+                                                         disps, TR_X11_MAX_DISPLAYS);
     if (count > 0) {
         const int idx = tr_x11_select_display(disps, count, in->target_display_id);
         if (idx >= 0) {
@@ -358,7 +359,7 @@ static void maybe_reset_saver_locked(tr_input_x11_t *in) {
 }
 
 static void move_pointer_locked(tr_input_x11_t *in, double norm_x, double norm_y) {
-    /* shortcut: refresh RandR display bounds at most once per second; upgrade to XRRSelectInput for instant hotplug. */
+    /* shortcut: poll RandR on existing Display at most once per second; upgrade to XRRSelectInput for instant hotplug. */
     const int64_t now = monotonic_ms();
     if (in->disp_dirty || now - in->last_disp_refresh_ms >= TR_X11_DISP_REFRESH_MS) {
         refresh_display_rect_locked(in);

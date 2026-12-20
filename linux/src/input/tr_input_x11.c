@@ -310,8 +310,17 @@ static uint32_t resolve_keycode_locked(const tr_input_x11_t *in, const char *dom
 }
 
 static void refresh_display_rect_locked(tr_input_x11_t *in) {
-    const int rw = in->libs.XDisplayWidth(in->dpy, in->screen);
-    const int rh = in->libs.XDisplayHeight(in->dpy, in->screen);
+    int rw = in->libs.XDisplayWidth(in->dpy, in->screen);
+    int rh = in->libs.XDisplayHeight(in->dpy, in->screen);
+    const Window root = in->libs.XRootWindow(in->dpy, in->screen);
+    XWindowAttributes rattr;
+    memset(&rattr, 0, sizeof(rattr));
+    if (root != TR_X11_NONE &&
+        in->libs.XGetWindowAttributes(in->dpy, root, &rattr) &&
+        rattr.width > 0 && rattr.height > 0) {
+        rw = rattr.width;
+        rh = rattr.height;
+    }
     in->root_w = rw;
     in->root_h = rh;
     in->disp_dirty = false;
@@ -579,6 +588,9 @@ void tr_input_x11_magnify(tr_input_x11_t *in, tr_magnify_phase_t phase,
             in->wheel_y_accum = 0.0;
             (void)in->libs.XFlush(in->dpy);
         } else if (phase == TR_MAGNIFY_BEGIN || phase == TR_MAGNIFY_CHANGE) {
+            if (phase == TR_MAGNIFY_BEGIN) {
+                in->wheel_y_accum = 0.0;
+            }
             if (has_pos && isfinite(norm_x) && isfinite(norm_y)) {
                 move_pointer_locked(in, norm_x, norm_y);
             }

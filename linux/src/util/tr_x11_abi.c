@@ -90,6 +90,8 @@ bool tr_x11_load(tr_x11_libs_t *libs) {
     LOAD_REQ(libs->x11_so, XGetWindowProperty);
     LOAD_REQ(libs->x11_so, XChangeProperty);
     LOAD_REQ(libs->x11_so, XDeleteProperty);
+    LOAD_REQ(libs->x11_so, XGetSelectionOwner);
+    LOAD_REQ(libs->x11_so, XConvertSelection);
     LOAD_REQ(libs->x11_so, XGetTextProperty);
     LOAD_REQ(libs->x11_so, XFreeStringList);
     LOAD_REQ(libs->x11_so, XGetWMName);

@@ -4,6 +4,7 @@
 
 #include "host/tr_host_internal.h"
 #include "tr_wayland_dnd.h"
+#include "util/tr_display_backend.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -18,10 +19,21 @@
 } while (0)
 
 typedef struct {
+    tr_display_backend_t backend;
+
+    int probe_rc;
+    tr_drop_target_t probe_out;
+
     int resolve_rc;
     double resolved_nx;
     double resolved_ny;
     char resolved_disp[64];
+
+    int can_paste_calls;
+    bool can_paste_ret;
+    double can_paste_nx;
+    double can_paste_ny;
+    char can_paste_disp[64];
 
     int dnd_calls;
     tr_wl_dnd_result_t dnd_rc;
@@ -51,7 +63,24 @@ static fake_state_t g_st;
 
 static void reset_state(void) {
     memset(&g_st, 0, sizeof(g_st));
+    g_st.backend = TR_BACKEND_X11;
+    g_st.probe_rc = -1;
+    g_st.can_paste_ret = true;
     g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+}
+
+tr_display_backend_t tr_display_backend_get(void) {
+    return g_st.backend;
+}
+
+bool tr_drop_target_x11_window_can_paste(const char *window_id, double norm_x, double norm_y,
+                                         const char *display_id) {
+    CHECK(window_id && strcmp(window_id, "0x1234") == 0);
+    g_st.can_paste_calls++;
+    g_st.can_paste_nx = norm_x;
+    g_st.can_paste_ny = norm_y;
+    snprintf(g_st.can_paste_disp, sizeof(g_st.can_paste_disp), "%s", display_id ? display_id : "");
+    return g_st.can_paste_ret;
 }
 
 int tr_drop_target_resolve_tracked_window(const char *window_id,
@@ -70,8 +99,10 @@ int tr_drop_target_resolve_tracked_window(const char *window_id,
 
 int tr_drop_target_probe(double norm_x, double norm_y, const char *display_id,
                          tr_drop_target_t *out) {
-    (void)norm_x; (void)norm_y; (void)display_id; (void)out;
-    return -1;
+    (void)norm_x; (void)norm_y; (void)display_id;
+    if (g_st.probe_rc != 0) return g_st.probe_rc;
+    *out = g_st.probe_out;
+    return 0;
 }
 
 tr_wl_dnd_result_t tr_wayland_dnd_drop(double norm_x, double norm_y,
@@ -101,6 +132,7 @@ void tr_input_set_output(tr_input_t *in, const char *display_id) {
 
 void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
     (void)in;
+    CHECK(g_st.key_count == 0); /* mouse_move must happen before Ctrl+V */
     g_st.move_calls++;
     g_st.move_nx = norm_x;
     g_st.move_ny = norm_y;
@@ -108,6 +140,7 @@ void tr_input_mouse_move(tr_input_t *in, double norm_x, double norm_y) {
 
 void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods) {
     (void)in;
+    CHECK(g_st.move_calls == 1); /* Ctrl+V must only follow mouse_move */
     if (g_st.key_count < 8) {
         snprintf(g_st.key_codes[g_st.key_count], 32, "%s", dom_code);
         g_st.key_downs[g_st.key_count] = down;
@@ -206,6 +239,23 @@ static void invoke_paste_tracked(const char *display) {
     tr_host_handle_clipboard(&host, NULL, &req);
 }
 
+static void invoke_paste_untracked(const char *display) {
+    char body[512];
+    snprintf(body, sizeof(body),
+             "{\"files\":[\"demo.txt\"],\"paste\":true,\"x\":0.35,\"y\":0.65,\"display\":\"%s\"}",
+             display ? display : "");
+    tailhttp_req_t req;
+    memset(&req, 0, sizeof(req));
+    strcpy(req.method, "POST");
+    req.body = body;
+    req.body_len = strlen(body);
+
+    tr_host_t host;
+    memset(&host, 0, sizeof(host));
+    host.input = (tr_input_t *)(uintptr_t)0x1;
+    tr_host_handle_clipboard(&host, NULL, &req);
+}
+
 static void assert_ctrl_v_sequence(void) {
     CHECK(g_st.key_count == 4);
     CHECK(strcmp(g_st.key_codes[0], "ControlLeft") == 0 && g_st.key_downs[0] && g_st.key_mods[0] == TR_MOD_CTRL);
@@ -215,18 +265,23 @@ static void assert_ctrl_v_sequence(void) {
 }
 
 int main(void) {
-    /* 1. Tracked window resolves, DnD unavailable -> clipboard + Ctrl+V at resolved coords */
+    /* 1. X11, tracked window resolves + active/unoccluded, DnD unavailable -> move then Ctrl+V */
     reset_state();
+    g_st.backend = TR_BACKEND_X11;
     g_st.resolve_rc = 0;
     g_st.resolved_nx = 0.42;
     g_st.resolved_ny = 0.73;
     strcpy(g_st.resolved_disp, "SCREEN-0");
+    g_st.can_paste_ret = true;
     g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
     invoke_paste_tracked("HDMI-1");
     CHECK(g_st.resp_status == 200);
     CHECK(strcmp(g_st.resp_body, "{\"pasted\":true}") == 0);
     CHECK(g_st.dnd_calls == 1);
     CHECK(strcmp(g_st.dnd_disp, "SCREEN-0") == 0);
+    CHECK(g_st.can_paste_calls == 1);
+    CHECK(fabs(g_st.can_paste_nx - 0.42) < 1e-9 && fabs(g_st.can_paste_ny - 0.73) < 1e-9);
+    CHECK(strcmp(g_st.can_paste_disp, "SCREEN-0") == 0);
     CHECK(g_st.clip_calls == 1);
     CHECK(strcmp(g_st.clip_mime, "text/uri-list") == 0);
     CHECK(strcmp(g_st.input_disp, "SCREEN-0") == 0);
@@ -234,19 +289,57 @@ int main(void) {
     CHECK(fabs(g_st.move_nx - 0.42) < 1e-9 && fabs(g_st.move_ny - 0.73) < 1e-9);
     assert_ctrl_v_sequence();
 
-    /* 2. Tracked window fails to resolve -> clipboard only, NO mouse move or Ctrl+V */
+    /* 2. X11, tracked window resolves but unfocused/occluded -> clipboard only, zero keys */
     reset_state();
+    g_st.backend = TR_BACKEND_X11;
+    g_st.resolve_rc = 0;
+    g_st.resolved_nx = 0.42;
+    g_st.resolved_ny = 0.73;
+    strcpy(g_st.resolved_disp, "SCREEN-0");
+    g_st.can_paste_ret = false;
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_tracked("HDMI-1");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
+    CHECK(g_st.can_paste_calls == 1);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 0);
+    CHECK(g_st.key_count == 0);
+
+    /* 3. Wayland, tracked window resolves, DnD fails -> fail closed, clipboard only, zero keys */
+    reset_state();
+    g_st.backend = TR_BACKEND_WAYLAND;
+    g_st.resolve_rc = 0;
+    g_st.resolved_nx = 0.42;
+    g_st.resolved_ny = 0.73;
+    strcpy(g_st.resolved_disp, "DP-1");
+    g_st.can_paste_ret = true;
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_tracked("DP-1");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
+    CHECK(g_st.dnd_calls == 1);
+    CHECK(g_st.can_paste_calls == 0);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 0);
+    CHECK(g_st.key_count == 0);
+
+    /* 4. X11, tracked window fails to resolve -> clipboard only, NO dnd/can_paste/mouse/Ctrl+V */
+    reset_state();
+    g_st.backend = TR_BACKEND_X11;
     g_st.resolve_rc = -1;
     invoke_paste_tracked("HDMI-1");
     CHECK(g_st.resp_status == 200);
     CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
     CHECK(g_st.dnd_calls == 0);
+    CHECK(g_st.can_paste_calls == 0);
     CHECK(g_st.clip_calls == 1);
     CHECK(g_st.move_calls == 0);
     CHECK(g_st.key_count == 0);
 
-    /* 3. Tracked window resolves, DnD succeeds -> no clipboard write, no Ctrl+V */
+    /* 5. X11, tracked window resolves, DnD succeeds -> no can_paste, no clipboard, no Ctrl+V */
     reset_state();
+    g_st.backend = TR_BACKEND_X11;
     g_st.resolve_rc = 0;
     g_st.resolved_nx = 0.30;
     g_st.resolved_ny = 0.50;
@@ -256,21 +349,87 @@ int main(void) {
     CHECK(g_st.resp_status == 200);
     CHECK(strcmp(g_st.resp_body, "{\"pasted\":true,\"dropped\":true}") == 0);
     CHECK(g_st.dnd_calls == 1);
+    CHECK(g_st.can_paste_calls == 0);
     CHECK(g_st.clip_calls == 0);
     CHECK(g_st.move_calls == 0);
     CHECK(g_st.key_count == 0);
 
-    /* 4. Empty resolved_disp falls back to request display */
+    /* 6. X11, empty resolved_disp falls back to request display */
     reset_state();
+    g_st.backend = TR_BACKEND_X11;
     g_st.resolve_rc = 0;
     g_st.resolved_nx = 0.55;
     g_st.resolved_ny = 0.25;
     g_st.resolved_disp[0] = '\0';
+    g_st.can_paste_ret = true;
     g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
     invoke_paste_tracked("HDMI-1");
     CHECK(g_st.resp_status == 200);
     CHECK(strcmp(g_st.resp_body, "{\"pasted\":true}") == 0);
+    CHECK(strcmp(g_st.can_paste_disp, "HDMI-1") == 0);
     CHECK(strcmp(g_st.input_disp, "HDMI-1") == 0);
+    assert_ctrl_v_sequence();
+
+    /* 7. X11 untracked: probe failed -> clipboard only, zero keys */
+    reset_state();
+    g_st.backend = TR_BACKEND_X11;
+    g_st.probe_rc = -1;
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_untracked("SCREEN-0");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
+    CHECK(g_st.can_paste_calls == 0);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 0);
+    CHECK(g_st.key_count == 0);
+
+    /* 8. X11 untracked: probe succeeded with empty window_id -> clipboard only, zero keys */
+    reset_state();
+    g_st.backend = TR_BACKEND_X11;
+    g_st.probe_rc = 0;
+    g_st.probe_out.kind = TR_DROP_KIND_APP;
+    g_st.probe_out.window_id[0] = '\0';
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_untracked("SCREEN-0");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
+    CHECK(g_st.can_paste_calls == 0);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 0);
+    CHECK(g_st.key_count == 0);
+
+    /* 9. X11 untracked: probe succeeded but unfocused/occluded -> clipboard only, zero keys */
+    reset_state();
+    g_st.backend = TR_BACKEND_X11;
+    g_st.probe_rc = 0;
+    g_st.probe_out.kind = TR_DROP_KIND_APP;
+    strcpy(g_st.probe_out.window_id, "0x1234");
+    g_st.can_paste_ret = false;
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_untracked("SCREEN-0");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":false}") == 0);
+    CHECK(g_st.can_paste_calls == 1);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 0);
+    CHECK(g_st.key_count == 0);
+
+    /* 10. X11 untracked: probe succeeded + active/unoccluded -> move then Ctrl+V */
+    reset_state();
+    g_st.backend = TR_BACKEND_X11;
+    g_st.probe_rc = 0;
+    g_st.probe_out.kind = TR_DROP_KIND_FOLDER;
+    strcpy(g_st.probe_out.window_id, "0x1234");
+    g_st.can_paste_ret = true;
+    g_st.dnd_rc = TR_WL_DND_UNAVAILABLE;
+    invoke_paste_untracked("SCREEN-0");
+    CHECK(g_st.resp_status == 200);
+    CHECK(strcmp(g_st.resp_body, "{\"pasted\":true}") == 0);
+    CHECK(g_st.can_paste_calls == 1);
+    CHECK(fabs(g_st.can_paste_nx - 0.35) < 1e-9 && fabs(g_st.can_paste_ny - 0.65) < 1e-9);
+    CHECK(strcmp(g_st.can_paste_disp, "SCREEN-0") == 0);
+    CHECK(g_st.clip_calls == 1);
+    CHECK(g_st.move_calls == 1);
     assert_ctrl_v_sequence();
 
     printf("test_host_transfer_x11: PASS\n");

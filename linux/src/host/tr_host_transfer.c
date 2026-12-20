@@ -1,5 +1,7 @@
+#include "tr_drop_target_x11.h"
 #include "tr_host_internal.h"
 #include "tr_wayland_dnd.h"
+#include "util/tr_display_backend.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -196,6 +198,12 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                         tailhttp_send_json(conn, 200, ok_json, strlen(ok_json), NULL);
                         return;
                     }
+                    if (tr_display_backend_get() == TR_BACKEND_X11) {
+                        can_paste = tr_drop_target_x11_window_can_paste(
+                            window_id, paste_nx, paste_ny, paste_disp);
+                    } else {
+                        can_paste = false;
+                    }
                 } else {
                     can_paste = false;
                 }
@@ -226,6 +234,13 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                     const char *ok_json = "{\"pasted\":true,\"dropped\":true}";
                     tailhttp_send_json(conn, 200, ok_json, strlen(ok_json), NULL);
                     return;
+                }
+                if (tr_display_backend_get() == TR_BACKEND_X11) {
+                    can_paste = have_probe &&
+                                probed.kind != TR_DROP_KIND_DEFAULT &&
+                                probed.window_id[0] != '\0' &&
+                                tr_drop_target_x11_window_can_paste(
+                                    probed.window_id, paste_nx, paste_ny, paste_disp);
                 }
             }
 

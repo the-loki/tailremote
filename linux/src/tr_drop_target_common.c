@@ -58,6 +58,28 @@ bool tr_drop_target_is_terminal_app(const char *cls) {
     return false;
 }
 
+static bool is_sensitive_home_subdir(const char *real_buf, const char *home_real) {
+    size_t hlen = strlen(home_real);
+    const char *rel = real_buf + hlen;
+    if (*rel == '/') rel++;
+    if (!rel[0]) return false;
+
+    static const char *const k_sensitive[] = {
+        ".ssh",
+        ".gnupg",
+        ".config/autostart",
+        ".local/share/applications",
+    };
+    for (size_t i = 0; i < sizeof(k_sensitive) / sizeof(k_sensitive[0]); ++i) {
+        size_t slen = strlen(k_sensitive[i]);
+        if (strncmp(rel, k_sensitive[i], slen) == 0 &&
+            (rel[slen] == '\0' || rel[slen] == '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool validate_dir_under_home(const char *raw_path, const char *home_real,
                                     char *resolved_out, size_t cap) {
     if (!raw_path || !raw_path[0] || !home_real || !home_real[0]) {
@@ -78,6 +100,9 @@ static bool validate_dir_under_home(const char *raw_path, const char *home_real,
     if (real_buf[hlen] != '\0' && real_buf[hlen] != '/') {
         return false;
     }
+    if (is_sensitive_home_subdir(real_buf, home_real)) {
+        return false;
+    }
     if (strlen(real_buf) >= cap) {
         return false;
     }
@@ -91,18 +116,25 @@ bool tr_drop_target_read_proc_cwd(int pid, const char *home_real, char *out, siz
     char target[PATH_MAX];
     snprintf(link_path, sizeof(link_path), "/proc/%d/cwd", pid);
     ssize_t n = readlink(link_path, target, sizeof(target) - 1);
-    if (n <= 0) {
+    if (n <= 0 || (size_t)n >= sizeof(target) - 1) {
         return false;
     }
     target[n] = '\0';
     return validate_dir_under_home(target, home_real, out, cap);
 }
 
-bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_real,
-                                         char *out, size_t cap) {
-    if (pid <= 0 || depth > 2) {
+enum {
+    TR_DROP_PROC_BUDGET_NODES = 64,
+    TR_DROP_PROC_MAX_TASKS    = 32,
+    TR_DROP_PROC_MAX_CHILDREN = 32,
+};
+
+static bool find_child_shell_cwd_budgeted(int pid, int depth, const char *home_real,
+                                          char *out, size_t cap, int *budget) {
+    if (pid <= 0 || depth > 2 || !budget || *budget <= 0) {
         return false;
     }
+    (*budget)--;
 
     char task_dir_path[64];
     snprintf(task_dir_path, sizeof(task_dir_path), "/proc/%d/task", pid);
@@ -112,11 +144,14 @@ bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_re
     }
 
     bool found = false;
+    int tasks_seen = 0;
     struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
+    while ((ent = readdir(dir)) != NULL && *budget > 0 && tasks_seen < TR_DROP_PROC_MAX_TASKS) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
             continue;
         }
+        tasks_seen++;
+        (*budget)--;
         char children_path[128];
         snprintf(children_path, sizeof(children_path), "/proc/%d/task/%.32s/children",
                  pid, ent->d_name);
@@ -124,10 +159,13 @@ bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_re
         if (!f) continue;
 
         int child_pid = 0;
-        while (fscanf(f, "%d", &child_pid) == 1) {
+        int children_seen = 0;
+        while (*budget > 0 && children_seen < TR_DROP_PROC_MAX_CHILDREN &&
+               fscanf(f, "%d", &child_pid) == 1) {
             if (child_pid <= 0 || child_pid == pid) continue;
+            children_seen++;
             /* Prefer deeper child (e.g. shell -> foreground child) if valid */
-            if (depth < 2 && tr_drop_target_find_child_shell_cwd(child_pid, depth + 1, home_real, out, cap)) {
+            if (depth < 2 && find_child_shell_cwd_budgeted(child_pid, depth + 1, home_real, out, cap, budget)) {
                 found = true;
                 break;
             }
@@ -142,6 +180,12 @@ bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_re
 
     closedir(dir);
     return found;
+}
+
+bool tr_drop_target_find_child_shell_cwd(int pid, int depth, const char *home_real,
+                                         char *out, size_t cap) {
+    int budget = TR_DROP_PROC_BUDGET_NODES;
+    return find_child_shell_cwd_budgeted(pid, depth, home_real, out, cap, &budget);
 }
 
 void tr_drop_target_extract_folder_label(const char *path, const char *home_real,

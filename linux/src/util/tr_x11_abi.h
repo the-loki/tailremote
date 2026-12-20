@@ -98,8 +98,14 @@ enum {
     TR_X11_EXPOSE             = 12,
     TR_X11_DESTROY_NOTIFY     = 17,
     TR_X11_CONFIGURE_NOTIFY   = 22,
+    TR_X11_PROPERTY_NOTIFY    = 28,
+    TR_X11_SELECTION_NOTIFY   = 31,
     TR_X11_CLIENT_MESSAGE     = 33,
     TR_X11_MAPPING_NOTIFY     = 34,
+};
+
+enum {
+    TR_X11_PROPERTY_NEW_VALUE = 0,
 };
 
 enum {
@@ -113,6 +119,7 @@ enum {
     TR_X11_EXPOSURE_MASK        = 1L << 15,
     TR_X11_STRUCTURE_NOTIFY_MASK = 1L << 17,
     TR_X11_FOCUS_CHANGE_MASK    = 1L << 21,
+    TR_X11_PROPERTY_CHANGE_MASK = 1L << 22,
 };
 
 enum {
@@ -377,6 +384,29 @@ typedef struct {
     Bool send_event;
     Display *display;
     Window window;
+    Atom atom;
+    Time time;
+    int state;
+} XPropertyEvent;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    Bool send_event;
+    Display *display;
+    Window requestor;
+    Atom selection;
+    Atom target;
+    Atom property;
+    Time time;
+} XSelectionEvent;
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    Bool send_event;
+    Display *display;
+    Window window;
     Atom message_type;
     int format;
     union {
@@ -406,6 +436,8 @@ typedef union {
     XCrossingEvent xcrossing;
     XExposeEvent xexpose;
     XConfigureEvent xconfigure;
+    XPropertyEvent xproperty;
+    XSelectionEvent xselection;
     XClientMessageEvent xclient;
     XMappingEvent xmapping;
     long pad[24];
@@ -541,6 +573,9 @@ typedef struct {
     int (*XChangeProperty)(Display *dpy, Window w, Atom property, Atom type, int format,
                            int mode, const unsigned char *data, int nelements);
     int (*XDeleteProperty)(Display *dpy, Window w, Atom property);
+    Window (*XGetSelectionOwner)(Display *dpy, Atom selection);
+    int (*XConvertSelection)(Display *dpy, Atom selection, Atom target, Atom property,
+                             Window requestor, Time time);
     Status (*XGetTextProperty)(Display *dpy, Window w, XTextProperty *text_prop_return, Atom property);
     void (*XFreeStringList)(char **list);
     Status (*XGetWMName)(Display *dpy, Window w, XTextProperty *text_prop_return);

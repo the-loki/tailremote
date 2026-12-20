@@ -518,6 +518,7 @@ if(BUILD_TESTING)
     src/tr_proc.c
     src/util/tr_proc_spawn.c
     src/util/tr_display_backend.c
+    src/util/tr_x11_abi.c
   )
   target_include_directories(test_x11_clipboard PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"

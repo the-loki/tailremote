@@ -64,6 +64,8 @@ struct tr_capture_x11 {
     atomic_bool  settle_req;
     atomic_bool  show_cursor;
     atomic_bool  force_xgetimage;
+    bool         has_custom_libs;
+    tr_x11_libs_t custom_libs;
     int          wake_fd;
 
     x11_slot_t   slots[TR_X11_BUF_SLOTS];
@@ -216,8 +218,19 @@ int tr_capture_x11_list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
     }
     int scr = x11->XDefaultScreen(dpy);
     Window root = x11->XRootWindow(dpy, scr);
-    int32_t root_w = x11->XDisplayWidth(dpy, scr);
-    int32_t root_h = x11->XDisplayHeight(dpy, scr);
+    int32_t root_w = 0;
+    int32_t root_h = 0;
+    XWindowAttributes attr;
+    memset(&attr, 0, sizeof(attr));
+    if (x11->XGetWindowAttributes &&
+        x11->XGetWindowAttributes(dpy, root, &attr) &&
+        attr.width > 0 && attr.height > 0) {
+        root_w = attr.width;
+        root_h = attr.height;
+    } else if (x11->XDisplayWidth && x11->XDisplayHeight) {
+        root_w = x11->XDisplayWidth(dpy, scr);
+        root_h = x11->XDisplayHeight(dpy, scr);
+    }
     if (root_w <= 0 || root_h <= 0) {
         return -1;
     }
@@ -348,15 +361,108 @@ void tr_capture_x11_wake_dpms(void) {
     tr_x11_unload(&x11);
 }
 
-static bool image_is_xrgb8888_le(const XImage *img) {
-    return img && img->data && img->width > 0 && img->height > 0 &&
-           img->bytes_per_line >= img->width * 4 &&
-           (img->depth == 24 || img->depth == 32) &&
-           img->bits_per_pixel == 32 &&
-           img->byte_order == TR_X11_LSB_FIRST &&
-           img->red_mask == 0x00FF0000UL &&
-           img->green_mask == 0x0000FF00UL &&
-           img->blue_mask == 0x000000FFUL;
+typedef enum {
+    X11_IMG_UNSUPPORTED = 0,
+    X11_IMG_BGRX32,
+    X11_IMG_RGBX32,
+    X11_IMG_BGR24,
+    X11_IMG_RGB24,
+} x11_img_fmt_t;
+
+static x11_img_fmt_t classify_ximage_format(const XImage *img) {
+    if (!img || img->width <= 0 || img->height <= 0 ||
+        img->byte_order != TR_X11_LSB_FIRST ||
+        (img->depth != 24 && img->depth != 32)) {
+        return X11_IMG_UNSUPPORTED;
+    }
+    bool is_bgr_masks = (img->red_mask == 0x00FF0000UL &&
+                         img->green_mask == 0x0000FF00UL &&
+                         img->blue_mask == 0x000000FFUL);
+    bool is_rgb_masks = (img->red_mask == 0x000000FFUL &&
+                         img->green_mask == 0x0000FF00UL &&
+                         img->blue_mask == 0x00FF0000UL);
+    if (!is_bgr_masks && !is_rgb_masks) {
+        return X11_IMG_UNSUPPORTED;
+    }
+    int64_t w = (int64_t)img->width;
+    int64_t stride = (int64_t)img->bytes_per_line;
+    if (stride <= 0) {
+        return X11_IMG_UNSUPPORTED;
+    }
+    if (img->bits_per_pixel == 32 && stride >= w * 4) {
+        return is_bgr_masks ? X11_IMG_BGRX32 : X11_IMG_RGBX32;
+    }
+    if (img->bits_per_pixel == 24 && stride >= w * 3) {
+        return is_bgr_masks ? X11_IMG_BGR24 : X11_IMG_RGB24;
+    }
+    return X11_IMG_UNSUPPORTED;
+}
+
+bool tr_x11_image_format_supported(const XImage *img) {
+    return classify_ximage_format(img) != X11_IMG_UNSUPPORTED;
+}
+
+bool tr_x11_convert_ximage_to_xrgb8888(const XImage *img, uint8_t *dst,
+                                       uint32_t dst_stride) {
+    x11_img_fmt_t fmt = classify_ximage_format(img);
+    if (fmt == X11_IMG_UNSUPPORTED || !img->data || !dst) {
+        return false;
+    }
+    uint32_t w = (uint32_t)img->width;
+    uint32_t h = (uint32_t)img->height;
+    uint32_t row_bytes = w * 4u;
+    if (dst_stride < row_bytes) {
+        return false;
+    }
+    uint32_t src_stride = (uint32_t)img->bytes_per_line;
+    if (fmt == X11_IMG_BGRX32) {
+        if (src_stride == dst_stride && dst_stride == row_bytes) {
+            memcpy(dst, img->data, (size_t)row_bytes * h);
+        } else {
+            for (uint32_t y = 0; y < h; y++) {
+                memcpy(dst + (size_t)y * dst_stride,
+                       img->data + (size_t)y * src_stride, row_bytes);
+            }
+        }
+        return true;
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *s = (const uint8_t *)img->data + (size_t)y * src_stride;
+        uint8_t *d = dst + (size_t)y * dst_stride;
+        if (fmt == X11_IMG_RGBX32) {
+            for (uint32_t x = 0; x < w; x++) {
+                d[x * 4u + 0] = s[x * 4u + 2];
+                d[x * 4u + 1] = s[x * 4u + 1];
+                d[x * 4u + 2] = s[x * 4u + 0];
+                d[x * 4u + 3] = 0xFFu;
+            }
+        } else if (fmt == X11_IMG_BGR24) {
+            for (uint32_t x = 0; x < w; x++) {
+                d[x * 4u + 0] = s[x * 3u + 0];
+                d[x * 4u + 1] = s[x * 3u + 1];
+                d[x * 4u + 2] = s[x * 3u + 2];
+                d[x * 4u + 3] = 0xFFu;
+            }
+        } else { /* X11_IMG_RGB24 */
+            for (uint32_t x = 0; x < w; x++) {
+                d[x * 4u + 0] = s[x * 3u + 2];
+                d[x * 4u + 1] = s[x * 3u + 1];
+                d[x * 4u + 2] = s[x * 3u + 0];
+                d[x * 4u + 3] = 0xFFu;
+            }
+        }
+    }
+    return true;
+}
+
+static void log_unsupported_image(const char *kind, const XImage *img) {
+    if (!img) {
+        return;
+    }
+    fprintf(stderr,
+            "[capture-x11] unsupported %s format: depth=%d bpp=%d order=%d masks=%#lx/%#lx/%#lx\n",
+            kind, img->depth, img->bits_per_pixel, img->byte_order,
+            img->red_mask, img->green_mask, img->blue_mask);
 }
 
 static void shm_destroy(const tr_x11_libs_t *x11, Display *dpy, x11_shm_t *shm) {
@@ -397,7 +503,16 @@ static bool shm_init(const tr_x11_libs_t *x11, Display *dpy, int scr,
     int depth = x11->XDefaultDepth(dpy, scr);
     shm->img = x11->XShmCreateImage(dpy, vis, (unsigned int)depth, TR_X11_ZPIXMAP,
                                     NULL, &shm->seg, (unsigned int)w, (unsigned int)h);
-    if (!shm->img || shm->img->bytes_per_line <= 0) {
+    if (!shm->img || shm->img->bytes_per_line <= 0 || h <= 0) {
+        shm_destroy(x11, dpy, shm);
+        return false;
+    }
+    if (!tr_x11_image_format_supported(shm->img)) {
+        log_unsupported_image("XShm", shm->img);
+        shm_destroy(x11, dpy, shm);
+        return false;
+    }
+    if ((size_t)shm->img->bytes_per_line > SIZE_MAX / (size_t)h) {
         shm_destroy(x11, dpy, shm);
         return false;
     }
@@ -437,25 +552,60 @@ static bool shm_init(const tr_x11_libs_t *x11, Display *dpy, int scr,
     return true;
 }
 
-static bool slot_copy_image(x11_slot_t *slot, const XImage *img) {
-    if (!image_is_xrgb8888_le(img)) {
-        return false;
+typedef enum {
+    SLOT_COPY_OK = 0,
+    SLOT_COPY_UNSUPPORTED_FMT,
+    SLOT_COPY_ERR,
+} slot_copy_rc_t;
+
+static slot_copy_rc_t slot_copy_image(x11_slot_t *slot, const XImage *img) {
+    if (!tr_x11_image_format_supported(img)) {
+        return SLOT_COPY_UNSUPPORTED_FMT;
+    }
+    if (!img->data) {
+        return SLOT_COPY_ERR;
     }
     uint32_t w = (uint32_t)img->width;
     uint32_t h = (uint32_t)img->height;
-    uint32_t stride = (uint32_t)img->bytes_per_line;
+    uint32_t stride = w * 4u;
+    if ((size_t)stride > SIZE_MAX / (size_t)h) {
+        return SLOT_COPY_ERR;
+    }
     size_t need = (size_t)stride * (size_t)h;
     if (slot->cap < need) {
         uint8_t *nb = (uint8_t *)realloc(slot->data, need);
-        if (!nb) return false;
+        if (!nb) return SLOT_COPY_ERR;
         slot->data = nb;
         slot->cap = need;
     }
-    memcpy(slot->data, img->data, need);
+    if (!tr_x11_convert_ximage_to_xrgb8888(img, slot->data, stride)) {
+        return SLOT_COPY_UNSUPPORTED_FMT;
+    }
     slot->size = need;
     slot->width = w;
     slot->height = h;
     slot->stride = stride;
+    return SLOT_COPY_OK;
+}
+
+static bool display_geom_changed(const tr_display_t *a, const tr_display_t *b) {
+    return a->x != b->x || a->y != b->y || a->width != b->width || a->height != b->height;
+}
+
+static bool reprobe_display_target(const tr_x11_libs_t *x11, Display *dpy,
+                                   const char *display_id, tr_display_t *target,
+                                   bool *out_changed) {
+    if (out_changed) *out_changed = false;
+    tr_display_t disps[TR_X11_MAX_OUTPUTS];
+    int ndisps = tr_capture_x11_list_displays_on_dpy(x11, dpy, disps, TR_X11_MAX_OUTPUTS);
+    int sel = tr_x11_select_display(disps, ndisps, display_id);
+    if (sel < 0) {
+        return false;
+    }
+    if (display_geom_changed(target, &disps[sel])) {
+        *target = disps[sel];
+        if (out_changed) *out_changed = true;
+    }
     return true;
 }
 
@@ -526,15 +676,20 @@ static void stop_worker(tr_capture_x11_t *cap) {
 static void *capture_thread_main(void *arg) {
     tr_capture_x11_t *cap = (tr_capture_x11_t *)arg;
     tr_x11_libs_t x11;
-    if (!tr_x11_load(&x11)) {
-        atomic_store(&cap->active, false);
-        return NULL;
+    bool owns_x11 = !cap->has_custom_libs;
+    if (owns_x11) {
+        if (!tr_x11_load(&x11)) {
+            atomic_store(&cap->active, false);
+            return NULL;
+        }
+    } else {
+        x11 = cap->custom_libs;
     }
     tr_x11_install_error_handler(&x11);
 
     Display *dpy = x11.XOpenDisplay(NULL);
     if (!dpy) {
-        tr_x11_unload(&x11);
+        if (owns_x11) tr_x11_unload(&x11);
         atomic_store(&cap->active, false);
         return NULL;
     }
@@ -546,7 +701,7 @@ static void *capture_thread_main(void *arg) {
     int sel = tr_x11_select_display(disps, ndisps, cap->display_id);
     if (sel < 0) {
         x11.XCloseDisplay(dpy);
-        tr_x11_unload(&x11);
+        if (owns_x11) tr_x11_unload(&x11);
         atomic_store(&cap->active, false);
         return NULL;
     }
@@ -554,7 +709,8 @@ static void *capture_thread_main(void *arg) {
     tr_display_t target = disps[sel];
     bool use_xfixes = false;
     int xf_ev = 0, xf_err = 0;
-    if (x11.has_xfixes && x11.XFixesQueryExtension(dpy, &xf_ev, &xf_err)) {
+    if (x11.has_xfixes && x11.XFixesQueryExtension &&
+        x11.XFixesQueryExtension(dpy, &xf_ev, &xf_err)) {
         use_xfixes = true;
     }
 
@@ -577,7 +733,7 @@ static void *capture_thread_main(void *arg) {
     if (pthread_create(&cap->worker_thread, NULL, worker_main, cap) != 0) {
         shm_destroy(&x11, dpy, &shm);
         x11.XCloseDisplay(dpy);
-        tr_x11_unload(&x11);
+        if (owns_x11) tr_x11_unload(&x11);
         atomic_store(&cap->active, false);
         return NULL;
     }
@@ -587,6 +743,10 @@ static void *capture_thread_main(void *arg) {
     int64_t interval_us = 1000000LL / (int64_t)fps;
     int64_t next_cap_us = 0;
     int64_t last_emit_us = 0;
+    int64_t last_reprobe_us = 0;
+    int64_t last_err_log_us = 0;
+    int fail_streak = 0;
+    int geom_churn = 0;
     int settle_remaining = 0;
     bool has_any_frame = false;
     int cap_idx = 0;
@@ -595,6 +755,9 @@ static void *capture_thread_main(void *arg) {
         int64_t now = mono_us();
         if (now >= next_cap_us) {
             bool got = false;
+            bool unsupported_fmt = false;
+            bool geom_rebuilt = false;
+
             if (use_shm && atomic_load(&cap->force_xgetimage)) {
                 shm_destroy(&x11, dpy, &shm);
                 use_shm = false;
@@ -603,27 +766,71 @@ static void *capture_thread_main(void *arg) {
                 uint64_t err_before = tr_x11_error_count();
                 Bool ok = x11.XShmGetImage(dpy, root, shm.img, target.x, target.y, TR_X11_ALL_PLANES);
                 if (ok && tr_x11_error_count() == err_before) {
-                    got = slot_copy_image(&cap->slots[cap_idx], shm.img);
+                    slot_copy_rc_t rc = slot_copy_image(&cap->slots[cap_idx], shm.img);
+                    got = (rc == SLOT_COPY_OK);
+                    if (rc == SLOT_COPY_UNSUPPORTED_FMT) {
+                        log_unsupported_image("XShm", shm.img);
+                        unsupported_fmt = true;
+                    }
                 } else {
+                    bool changed = false;
                     shm_destroy(&x11, dpy, &shm);
                     use_shm = false;
+                    if (reprobe_display_target(&x11, dpy, cap->display_id, &target, &changed) &&
+                        changed) {
+                        geom_churn++;
+                        if (geom_churn <= 2 || now - last_err_log_us >= 5000000LL) {
+                            fprintf(stderr, "[capture-x11] display geometry changed to %dx%d+%d+%d\n",
+                                    target.width, target.height, target.x, target.y);
+                            last_err_log_us = now;
+                        }
+                        use_shm = !atomic_load(&cap->force_xgetimage) &&
+                                  shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        last_reprobe_us = 0;
+                        fail_streak = 0;
+                        if (geom_churn <= 1) {
+                            next_cap_us = now;
+                            geom_rebuilt = true;
+                        } else {
+                            int mult = geom_churn - 1;
+                            if (mult > 10) mult = 10;
+                            next_cap_us = now + (int64_t)mult * 50000LL;
+                        }
+                    }
                 }
             }
-            if (!got && !use_shm) {
+            if (geom_rebuilt) {
+                continue;
+            }
+            if (!got && !unsupported_fmt && !use_shm && next_cap_us <= now) {
                 XImage *img = x11.XGetImage(dpy, root, target.x, target.y,
                                             (unsigned int)target.width, (unsigned int)target.height,
                                             TR_X11_ALL_PLANES, TR_X11_ZPIXMAP);
                 if (img) {
-                    got = slot_copy_image(&cap->slots[cap_idx], img);
+                    slot_copy_rc_t rc = slot_copy_image(&cap->slots[cap_idx], img);
+                    got = (rc == SLOT_COPY_OK);
+                    if (rc == SLOT_COPY_UNSUPPORTED_FMT) {
+                        log_unsupported_image("XGetImage", img);
+                        unsupported_fmt = true;
+                    }
                     if (img->f.destroy_image) {
                         img->f.destroy_image(img);
-                    } else {
+                    } else if (x11.XDestroyImage) {
                         x11.XDestroyImage(img);
                     }
                 }
             }
 
+            if (unsupported_fmt) {
+                fprintf(stderr, "[capture-x11] stopping capture due to unsupported pixel format\n");
+                atomic_store(&cap->active, false);
+                break;
+            }
+
             if (got) {
+                fail_streak = 0;
+                geom_churn = 0;
+                last_reprobe_us = 0;
                 if (atomic_load(&cap->show_cursor) && use_xfixes) {
                     XFixesCursorImage *cur = x11.XFixesGetCursorImage(dpy);
                     if (cur && cur->pixels) {
@@ -661,7 +868,44 @@ static void *capture_thread_main(void *arg) {
                 settle_remaining = TR_X11_SETTLE_STEPS;
                 next_cap_us = t_ready + interval_us;
             } else {
-                next_cap_us = mono_us() + 50000LL;
+                fail_streak++;
+                if (last_err_log_us == 0 || now - last_err_log_us >= 5000000LL) {
+                    fprintf(stderr,
+                            "[capture-x11] frame capture failed (%d consecutive) on %dx%d+%d+%d\n",
+                            fail_streak, target.width, target.height, target.x, target.y);
+                    last_err_log_us = now;
+                }
+                if (next_cap_us > now) {
+                    /* Already backed off after oscillating geometry reprobe. */
+                } else if (last_reprobe_us == 0 || now - last_reprobe_us >= 500000LL) {
+                    bool changed = false;
+                    last_reprobe_us = now;
+                    if (reprobe_display_target(&x11, dpy, cap->display_id, &target, &changed) &&
+                        changed) {
+                        geom_churn++;
+                        if (geom_churn <= 2 || now - last_err_log_us >= 5000000LL) {
+                            fprintf(stderr, "[capture-x11] display geometry changed to %dx%d+%d+%d\n",
+                                    target.width, target.height, target.x, target.y);
+                            last_err_log_us = now;
+                        }
+                        shm_destroy(&x11, dpy, &shm);
+                        use_shm = !atomic_load(&cap->force_xgetimage) &&
+                                  shm_init(&x11, dpy, scr, target.width, target.height, &shm);
+                        fail_streak = 0;
+                        last_reprobe_us = 0;
+                        if (geom_churn <= 1) {
+                            next_cap_us = now;
+                            continue;
+                        }
+                        int mult = geom_churn - 1;
+                        if (mult > 10) mult = 10;
+                        next_cap_us = now + (int64_t)mult * 50000LL;
+                    } else {
+                        next_cap_us = mono_us() + 50000LL;
+                    }
+                } else {
+                    next_cap_us = mono_us() + 50000LL;
+                }
             }
         }
 
@@ -714,7 +958,7 @@ static void *capture_thread_main(void *arg) {
     stop_worker(cap);
     shm_destroy(&x11, dpy, &shm);
     x11.XCloseDisplay(dpy);
-    tr_x11_unload(&x11);
+    if (owns_x11) tr_x11_unload(&x11);
     atomic_store(&cap->active, false);
     return NULL;
 }
@@ -761,19 +1005,31 @@ tr_capture_x11_t *tr_capture_x11_create(const char *display_id, int target_fps,
     return cap;
 }
 
-int tr_capture_x11_start(tr_capture_x11_t *cap) {
+int tr_capture_x11_start_with_libs(tr_capture_x11_t *cap, const tr_x11_libs_t *libs) {
     if (!cap || cap->started) {
         return -1;
     }
-    tr_capture_x11_wake_dpms();
+    if (libs) {
+        cap->custom_libs = *libs;
+        cap->has_custom_libs = true;
+    } else {
+        memset(&cap->custom_libs, 0, sizeof(cap->custom_libs));
+        cap->has_custom_libs = false;
+        tr_capture_x11_wake_dpms();
+    }
     atomic_store(&cap->stop_req, false);
     atomic_store(&cap->active, true);
     if (pthread_create(&cap->thread, NULL, capture_thread_main, cap) != 0) {
+        cap->has_custom_libs = false;
         atomic_store(&cap->active, false);
         return -1;
     }
     cap->started = true;
     return 0;
+}
+
+int tr_capture_x11_start(tr_capture_x11_t *cap) {
+    return tr_capture_x11_start_with_libs(cap, NULL);
 }
 
 void tr_capture_x11_stop(tr_capture_x11_t *cap) {

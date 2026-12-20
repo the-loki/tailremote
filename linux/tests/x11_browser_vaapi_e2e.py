@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -312,7 +313,64 @@ def check_spoofed_proxy_rejected(host_bin: Path, web_dir: Path, env: dict[str, s
                 raise RuntimeError(f"spoof-check host exited with rc={rc}: {log_path.read_text(errors='replace')}")
 
 
-def run_e2e(host_bin: Path, web_dir: Path, display: str) -> None:
+def start_xvfb(base_env: dict[str, str], tmp_root: Path) -> tuple[subprocess.Popen[bytes], str, Path]:
+    xauth_file = tmp_root / "Xauthority"
+    xauth_file.touch(mode=0o600)
+    xauth_file.chmod(0o600)
+    cookie = subprocess.check_output(["mcookie"], text=True).strip()
+    r_fd, w_fd = os.pipe()
+    try:
+        with (tmp_root / "xvfb.log").open("wb") as xvfb_log:
+            proc = subprocess.Popen(
+                [
+                    "Xvfb", "-displayfd", str(w_fd), "-screen", "0", "1280x720x24",
+                    "-nolisten", "tcp", "-auth", str(xauth_file),
+                    "+extension", "RANDR", "+extension", "XFIXES",
+                    "+extension", "DAMAGE", "+extension", "XTEST", "+extension", "MIT-SHM",
+                ],
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=xvfb_log,
+                stderr=subprocess.STDOUT,
+                pass_fds=(w_fd,),
+            )
+    finally:
+        os.close(w_fd)
+
+    raw = b""
+    deadline = time.monotonic() + 5.0
+    try:
+        while time.monotonic() < deadline and b"\n" not in raw:
+            ready, _, _ = select.select([r_fd], [], [], 0.2)
+            if ready:
+                chunk = os.read(r_fd, 64)
+                if not chunk:
+                    break
+                raw += chunk
+            elif proc.poll() is not None:
+                break
+    finally:
+        os.close(r_fd)
+
+    num = raw.decode("ascii", errors="replace").strip()
+    if not num.isdigit():
+        try:
+            terminate_proc(proc, "Xvfb")
+        except Exception:
+            pass
+        raise RuntimeError(f"Xvfb failed to report displayfd: {(tmp_root / 'xvfb.log').read_text(errors='replace')}")
+
+    display = f":{num}"
+    subprocess.run(
+        ["xauth", "-f", str(xauth_file)],
+        input=f"add {display} . {cookie}\n",
+        text=True,
+        check=True,
+    )
+    return proc, display, xauth_file
+
+
+def run_e2e(host_bin: Path, web_dir: Path) -> None:
     render_node = Path("/dev/dri/renderD128")
     if not render_node.exists() or not os.access(render_node, os.R_OK | os.W_OK):
         msg = "SKIP: /dev/dri/renderD128 unavailable or not rw"
@@ -356,7 +414,6 @@ def run_e2e(host_bin: Path, web_dir: Path, display: str) -> None:
             "XDG_CACHE_HOME": str(cache_dir),
             "XDG_RUNTIME_DIR": str(run_dir),
             "TAILREMOTE_SETTINGS_PATH": str(cfg_dir / "settings.json"),
-            "DISPLAY": display,
             "XDG_SESSION_TYPE": "x11",
             "XDG_CURRENT_DESKTOP": "XFCE",
             "TAILREMOTE_BACKEND": "wayland",  # Ensure CLI --backend x11 overrides env
@@ -365,19 +422,11 @@ def run_e2e(host_bin: Path, web_dir: Path, display: str) -> None:
         base_env.pop("WAYLAND_DISPLAY", None)
         base_env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
 
-        print(f"==> Starting Xvfb {display} + D-Bus + xfwm4 + xfce4-panel")
-        with (tmp_root / "xvfb.log").open("wb") as xvfb_log:
-            xvfb_proc = subprocess.Popen(
-                [
-                    "Xvfb", display, "-screen", "0", "1280x720x24", "-ac",
-                    "+extension", "RANDR", "+extension", "XFIXES",
-                    "+extension", "DAMAGE", "+extension", "XTEST", "+extension", "MIT-SHM",
-                ],
-                env=base_env,
-                stdin=subprocess.DEVNULL,
-                stdout=xvfb_log,
-                stderr=subprocess.STDOUT,
-            )
+        print("==> Starting Xvfb (dynamic -displayfd + xauth) + D-Bus + xfwm4 + xfce4-panel")
+        xvfb_proc, display, xauth_file = start_xvfb(base_env, tmp_root)
+        base_env["DISPLAY"] = display
+        base_env["XAUTHORITY"] = str(xauth_file)
+        os.environ["XAUTHORITY"] = str(xauth_file)
         wait_for_x11(display)
 
         # Start a session D-Bus + xfwm4 + xfce4-panel and capture DBUS_SESSION_BUS_ADDRESS.
@@ -619,15 +668,16 @@ def run_e2e(host_bin: Path, web_dir: Path, display: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("build_dir", nargs="?", default="/tmp/build-linux")
+    parser.add_argument("build_dir", nargs="?", default=os.environ.get("BUILD_DIR", ""))
     parser.add_argument("--web-dir", default=str(REPO_ROOT / "web"))
-    parser.add_argument("--display", default=os.environ.get("TR_E2E_DISPLAY", ":99"))
     args = parser.parse_args()
 
+    if not args.build_dir:
+        raise SystemExit("usage: x11_browser_vaapi_e2e.py <BUILD_DIR> (or set BUILD_DIR env var)")
     host_bin = Path(args.build_dir) / "tailremote"
     if not host_bin.is_file() or not os.access(host_bin, os.X_OK):
         raise SystemExit(f"error: tailremote binary not found or not executable: {host_bin}")
-    run_e2e(host_bin, Path(args.web_dir), args.display)
+    run_e2e(host_bin, Path(args.web_dir))
     return 0
 
 

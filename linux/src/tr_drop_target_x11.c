@@ -6,6 +6,7 @@
 #include "tr_drop_target_x11.h"
 #include "util/tr_x11_abi.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -13,12 +14,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+static const unsigned long TR_X11_ALL_DESKTOPS = 0xFFFFFFFFUL;
 
 enum {
-    TR_X11_ALL_DESKTOPS = 0xFFFFFFFFUL,
-    TR_X11_MAX_MONITORS = 16,
-    TR_X11_MAX_STACK    = 4096,
+    TR_X11_MAX_MONITORS     = 16,
+    TR_X11_MAX_STACK        = 512,
+    TR_X11_MAX_TREE_HOPS    = 16,
+    TR_XRES_CLIENT_ID_PID_M = 1U << 1,
 };
+
+typedef struct {
+    XID client;
+    unsigned int mask;
+} tr_xres_client_id_spec_t;
+
+typedef struct {
+    tr_xres_client_id_spec_t spec;
+    long length;
+    void *value;
+} tr_xres_client_id_value_t;
 
 typedef struct {
     char id[64];
@@ -32,6 +48,7 @@ typedef struct {
 typedef struct {
     Atom stacking;
     Atom client_list;
+    Atom active_window;
     Atom cur_desktop;
     Atom wm_desktop;
     Atom wm_state;
@@ -112,6 +129,7 @@ bool tr_drop_target_x11_has_occluder(const tr_x11_win_info_t *stack_bottom_to_to
 static void intern_drop_atoms(const tr_x11_libs_t *x11, Display *dpy, x11_drop_atoms_t *a) {
     a->stacking               = x11->XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", 0);
     a->client_list            = x11->XInternAtom(dpy, "_NET_CLIENT_LIST", 0);
+    a->active_window          = x11->XInternAtom(dpy, "_NET_ACTIVE_WINDOW", 0);
     a->cur_desktop            = x11->XInternAtom(dpy, "_NET_CURRENT_DESKTOP", 0);
     a->wm_desktop             = x11->XInternAtom(dpy, "_NET_WM_DESKTOP", 0);
     a->wm_state               = x11->XInternAtom(dpy, "_NET_WM_STATE", 0);
@@ -163,6 +181,42 @@ static bool window_has_atom(const tr_x11_libs_t *x11, Display *dpy, Window w,
     return found;
 }
 
+static void copy_utf8_trunc(char *dst, size_t cap, const unsigned char *src, size_t src_len) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src || src_len == 0) return;
+
+    size_t max_copy = cap - 1;
+    size_t copy = src_len < max_copy ? src_len : max_copy;
+    for (size_t i = 0; i < copy; ++i) {
+        if (src[i] == '\0') {
+            copy = i;
+            break;
+        }
+    }
+    if (copy < src_len && copy > 0 && (src[copy] & 0xC0U) == 0x80U) {
+        size_t start = copy;
+        while (start > 0 && (src[start - 1] & 0xC0U) == 0x80U) {
+            start--;
+        }
+        if (start > 0) {
+            unsigned char lead = src[start - 1];
+            size_t seq_len = (lead < 0x80U) ? 1
+                           : ((lead & 0xE0U) == 0xC0U) ? 2
+                           : ((lead & 0xF0U) == 0xE0U) ? 3
+                           : ((lead & 0xF8U) == 0xF0U) ? 4
+                           : 0;
+            if (seq_len == 0 || (start - 1) + seq_len > copy) {
+                copy = start - 1;
+            }
+        } else {
+            copy = 0;
+        }
+    }
+    memcpy(dst, src, copy);
+    dst[copy] = '\0';
+}
+
 static void read_window_title(const tr_x11_libs_t *x11, Display *dpy, Window w,
                               const x11_drop_atoms_t *a, char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -177,9 +231,7 @@ static void read_window_title(const tr_x11_libs_t *x11, Display *dpy, Window w,
                                 a->utf8_string, &actual_type, &actual_format,
                                 &nitems, &bytes_after, &prop) == TR_X11_SUCCESS &&
         prop && actual_format == 8 && nitems > 0) {
-        size_t copy = nitems < cap - 1 ? (size_t)nitems : cap - 1;
-        memcpy(out, prop, copy);
-        out[copy] = '\0';
+        copy_utf8_trunc(out, cap, prop, (size_t)nitems);
         x11->XFree(prop);
         return;
     }
@@ -187,10 +239,8 @@ static void read_window_title(const tr_x11_libs_t *x11, Display *dpy, Window w,
 
     XTextProperty tp;
     memset(&tp, 0, sizeof(tp));
-    if (x11->XGetWMName(dpy, w, &tp) != 0 && tp.value && tp.nitems > 0) {
-        size_t copy = tp.nitems < cap - 1 ? (size_t)tp.nitems : cap - 1;
-        memcpy(out, tp.value, copy);
-        out[copy] = '\0';
+    if (x11->XGetWMName(dpy, w, &tp) != 0 && tp.value && tp.format == 8 && tp.nitems > 0) {
+        copy_utf8_trunc(out, cap, tp.value, (size_t)tp.nitems);
     }
     if (tp.value) x11->XFree(tp.value);
 }
@@ -209,6 +259,10 @@ static bool query_window_info(const tr_x11_libs_t *x11, Display *dpy, Window roo
     out->viewable = (attr.map_state == TR_X11_IS_VIEWABLE);
     out->w = attr.width;
     out->h = attr.height;
+    /* Skip remaining X11 property roundtrips for unmapped/degenerate windows during scans. */
+    if (!read_meta && (!out->viewable || out->w <= 0 || out->h <= 0)) {
+        return false;
+    }
 
     int rx = 0, ry = 0;
     Window child = TR_X11_NONE;
@@ -274,8 +328,16 @@ static int list_monitors_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
     if (max_out <= 0) return 0;
     int scr = x11->XDefaultScreen(dpy);
     Window root = x11->XRootWindow(dpy, scr);
-    int root_w = x11->XDisplayWidth(dpy, scr);
-    int root_h = x11->XDisplayHeight(dpy, scr);
+    int root_w = 0, root_h = 0;
+    XWindowAttributes root_attr;
+    if (x11->XGetWindowAttributes(dpy, root, &root_attr) != 0 &&
+        root_attr.width > 0 && root_attr.height > 0) {
+        root_w = root_attr.width;
+        root_h = root_attr.height;
+    } else {
+        root_w = x11->XDisplayWidth(dpy, scr);
+        root_h = x11->XDisplayHeight(dpy, scr);
+    }
     if (root_w <= 0 || root_h <= 0) return 0;
 
     int count = 0;
@@ -360,10 +422,168 @@ static const x11_mon_t *find_monitor_containing(const x11_mon_t *mons, int count
     return NULL;
 }
 
+static void norm_to_mon_point(const x11_mon_t *mon, double nx, double ny,
+                              double *px_out, double *py_out) {
+    *px_out = (double)mon->x + nx * (double)(mon->w > 1 ? mon->w - 1 : 0);
+    *py_out = (double)mon->y + ny * (double)(mon->h > 1 ? mon->h - 1 : 0);
+}
+
+/* Fails closed (returns true) if target cannot be linked to root or XQueryTree fails. */
+static bool root_tree_has_occluder(const tr_x11_libs_t *x11, Display *dpy, Window root,
+                                   Window target_id, double px, double py) {
+    Window target_top = TR_X11_NONE;
+    Window cur = target_id;
+    for (int hop = 0; hop < TR_X11_MAX_TREE_HOPS; ++hop) {
+        Window qroot = TR_X11_NONE;
+        Window parent = TR_X11_NONE;
+        Window *children = NULL;
+        unsigned int nchildren = 0;
+        if (x11->XQueryTree(dpy, cur, &qroot, &parent, &children, &nchildren) == 0) {
+            return true;
+        }
+        if (children) x11->XFree(children);
+        if (parent == root) {
+            target_top = cur;
+            break;
+        }
+        if (parent == TR_X11_NONE || parent == cur) {
+            break;
+        }
+        cur = parent;
+    }
+    if (target_top == TR_X11_NONE) {
+        return true;
+    }
+
+    Window qroot = TR_X11_NONE;
+    Window parent = TR_X11_NONE;
+    Window *children = NULL;
+    unsigned int nchildren = 0;
+    if (x11->XQueryTree(dpy, root, &qroot, &parent, &children, &nchildren) == 0) {
+        return true;
+    }
+
+    bool occluded = true;
+    for (unsigned int i = nchildren; i-- > 0; ) {
+        Window w = children[i];
+        if (w == target_top) {
+            occluded = false;
+            break;
+        }
+        XWindowAttributes attr;
+        if (x11->XGetWindowAttributes(dpy, w, &attr) == 0) {
+            continue;
+        }
+        if (attr.map_state != TR_X11_IS_VIEWABLE || attr.class != TR_X11_INPUT_OUTPUT ||
+            attr.width <= 0 || attr.height <= 0) {
+            continue;
+        }
+        int64_t x1 = (int64_t)attr.x + (int64_t)attr.width;
+        int64_t y1 = (int64_t)attr.y + (int64_t)attr.height;
+        if (px >= (double)attr.x && px < (double)x1 &&
+            py >= (double)attr.y && py < (double)y1) {
+            occluded = true;
+            break;
+        }
+    }
+    if (children) x11->XFree(children);
+    return occluded;
+}
+
+static bool load_xres_sym(void *so, const char *name, void *out_fn) {
+    void *sym = dlsym(so, name);
+    if (!sym) return false;
+    memcpy(out_fn, &sym, sizeof(sym));
+    return true;
+}
+
+/* Requires libXRes.so.1 to verify _NET_WM_PID against the server's real client PID;
+ * fails closed if libXRes is unavailable. Keeps *so_out mapped until after XCloseDisplay(). */
+static bool xres_verify_window_pid(Display *dpy, Window win_id, int claimed_pid, void **so_out) {
+    *so_out = NULL;
+    void *so = dlopen("libXRes.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!so) {
+        return false;
+    }
+    Bool (*fn_query_ext)(Display *, int *, int *) = NULL;
+    Status (*fn_query_ids)(Display *, long, tr_xres_client_id_spec_t *, long *, tr_xres_client_id_value_t **) = NULL;
+    pid_t (*fn_get_pid)(tr_xres_client_id_value_t *) = NULL;
+    void (*fn_destroy)(long, tr_xres_client_id_value_t *) = NULL;
+
+    bool loaded = load_xres_sym(so, "XResQueryExtension", &fn_query_ext) &&
+                  load_xres_sym(so, "XResQueryClientIds", &fn_query_ids) &&
+                  load_xres_sym(so, "XResGetClientPid", &fn_get_pid) &&
+                  load_xres_sym(so, "XResClientIdsDestroy", &fn_destroy);
+    if (!loaded) {
+        dlclose(so);
+        return false;
+    }
+
+    int ev_base = 0, err_base = 0;
+    if (!fn_query_ext(dpy, &ev_base, &err_base)) {
+        dlclose(so);
+        return false;
+    }
+
+    *so_out = so;
+    tr_xres_client_id_spec_t spec = { .client = win_id, .mask = TR_XRES_CLIENT_ID_PID_M };
+    long num_ids = 0;
+    tr_xres_client_id_value_t *ids = NULL;
+    bool ok = false;
+    if (fn_query_ids(dpy, 1, &spec, &num_ids, &ids) == TR_X11_SUCCESS && ids && num_ids > 0) {
+        for (long i = 0; i < num_ids; ++i) {
+            pid_t real_pid = fn_get_pid(&ids[i]);
+            if (real_pid > 0) {
+                ok = ((int)real_pid == claimed_pid);
+                break;
+            }
+        }
+    }
+    if (ids) fn_destroy(num_ids, ids);
+    return ok;
+}
+
+static bool verify_terminal_proc(int pid) {
+    if (pid <= 0) return false;
+
+    char status_path[64];
+    snprintf(status_path, sizeof(status_path), "/proc/%d/status", pid);
+    FILE *f = fopen(status_path, "r");
+    if (!f) return false;
+    bool uid_ok = false;
+    char line[256];
+    unsigned long my_euid = (unsigned long)geteuid();
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long ruid = 0, euid = 0;
+        if (sscanf(line, "Uid:\t%lu\t%lu", &ruid, &euid) == 2 ||
+            sscanf(line, "Uid: %lu %lu", &ruid, &euid) == 2) {
+            uid_ok = (euid == my_euid);
+            break;
+        }
+    }
+    fclose(f);
+    if (!uid_ok) return false;
+
+    char exe_link[64];
+    char exe_path[PATH_MAX];
+    snprintf(exe_link, sizeof(exe_link), "/proc/%d/exe", pid);
+    ssize_t n = readlink(exe_link, exe_path, sizeof(exe_path) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(exe_path) - 1) {
+        return false;
+    }
+    exe_path[n] = '\0';
+    const char *base = strrchr(exe_path, '/');
+    base = base ? base + 1 : exe_path;
+    return tr_drop_target_is_terminal_app(base);
+}
+
 static bool load_stacking_infos(const tr_x11_libs_t *x11, Display *dpy, Window root,
                                 const x11_drop_atoms_t *a,
+                                bool allow_client_list_fallback,
+                                bool *has_stacking_out,
                                 unsigned long *cur_desktop_out,
                                 tr_x11_win_info_t **infos_out, size_t *count_out) {
+    *has_stacking_out = false;
     *cur_desktop_out = TR_X11_ALL_DESKTOPS;
     *infos_out = NULL;
     *count_out = 0;
@@ -380,18 +600,27 @@ static bool load_stacking_infos(const tr_x11_libs_t *x11, Display *dpy, Window r
     int rc = x11->XGetWindowProperty(dpy, root, a->stacking, 0, TR_X11_MAX_STACK, 0,
                                      TR_X11_ANY_PROPERTY_TYPE, &actual_type,
                                      &actual_format, &nitems, &bytes_after, &prop);
-    if (rc != TR_X11_SUCCESS || !prop || actual_format != 32 || nitems == 0) {
+    if (rc == TR_X11_SUCCESS && prop && actual_format == 32 && nitems > 0 && bytes_after == 0) {
+        *has_stacking_out = true;
+    } else {
         if (prop) { x11->XFree(prop); prop = NULL; }
-        /* xfwm4 4.20 may populate _NET_CLIENT_LIST before _NET_CLIENT_LIST_STACKING. */
+        if (!allow_client_list_fallback) {
+            return true;
+        }
+        /* xfwm4 4.20 may populate _NET_CLIENT_LIST before _NET_CLIENT_LIST_STACKING.
+         * Callers keep *has_stacking_out == false so FOLDER upgrades remain disabled. */
         rc = x11->XGetWindowProperty(dpy, root, a->client_list, 0, TR_X11_MAX_STACK, 0,
                                      TR_X11_ANY_PROPERTY_TYPE, &actual_type,
                                      &actual_format, &nitems, &bytes_after, &prop);
-    }
-    if (rc != TR_X11_SUCCESS || !prop || actual_format != 32 || nitems == 0) {
-        if (prop) x11->XFree(prop);
-        return true; /* Empty client list is valid (falls back to DEFAULT) */
+        if (rc != TR_X11_SUCCESS || !prop || actual_format != 32 || nitems == 0 || bytes_after != 0) {
+            if (prop) x11->XFree(prop);
+            return true;
+        }
     }
 
+    if (nitems > TR_X11_MAX_STACK) {
+        nitems = TR_X11_MAX_STACK;
+    }
     const Window *list = (const Window *)prop;
     tr_x11_win_info_t *infos = (tr_x11_win_info_t *)calloc((size_t)nitems, sizeof(*infos));
     if (!infos) {
@@ -466,6 +695,7 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
     }
 
     int rc = 0;
+    void *xres_so = NULL;
     int scr = x11.XDefaultScreen(dpy);
     Window root = x11.XRootWindow(dpy, scr);
 
@@ -479,16 +709,17 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
     x11_drop_atoms_t atoms;
     intern_drop_atoms(&x11, dpy, &atoms);
 
+    bool has_stacking = false;
     unsigned long cur_desktop = TR_X11_ALL_DESKTOPS;
     tr_x11_win_info_t *infos = NULL;
     size_t count = 0;
-    if (!load_stacking_infos(&x11, dpy, root, &atoms, &cur_desktop, &infos, &count)) {
+    if (!load_stacking_infos(&x11, dpy, root, &atoms, true, &has_stacking, &cur_desktop, &infos, &count)) {
         rc = -1;
         goto done;
     }
 
-    const double px = (double)mon->x + norm_x * (double)mon->w;
-    const double py = (double)mon->y + norm_y * (double)mon->h;
+    double px = 0.0, py = 0.0;
+    norm_to_mon_point(mon, norm_x, norm_y, &px, &py);
     int hit_idx = tr_drop_target_x11_hit_test(infos, count, cur_desktop, px, py);
     if (hit_idx < 0) {
         free(infos);
@@ -504,7 +735,10 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
 
     const char *app_name = hit.wm_class[0] ? hit.wm_class
                          : (hit.wm_instance[0] ? hit.wm_instance : hit.title);
-    snprintf(out->app_name, sizeof(out->app_name), "%s", app_name);
+    copy_utf8_trunc(out->app_name, sizeof(out->app_name), (const unsigned char *)app_name, strlen(app_name));
+    if (hit.window_id != 0) {
+        snprintf(out->window_id, sizeof(out->window_id), "0x%lx", hit.window_id);
+    }
 
     const char *fm_label = match_fm_label(&hit);
     if (fm_label) {
@@ -518,7 +752,6 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
             if (rel_y < 0) rel_y = 0;
             if (rel_y >= hit.h) rel_y = hit.h - 1;
             out->track_window = true;
-            snprintf(out->window_id, sizeof(out->window_id), "0x%lx", hit.window_id);
             out->rel_x = rel_x;
             out->rel_y = rel_y;
             out->win_w = hit.w;
@@ -527,7 +760,10 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
         goto done;
     }
 
-    if (match_terminal(&hit) && hit.pid > 0) {
+    if (has_stacking && match_terminal(&hit) && hit.pid > 0 &&
+        !root_tree_has_occluder(&x11, dpy, root, hit.window_id, px, py) &&
+        xres_verify_window_pid(dpy, hit.window_id, hit.pid, &xres_so) &&
+        verify_terminal_proc(hit.pid)) {
         const char *home_env = getenv("HOME");
         char home_real[PATH_MAX];
         if (home_env && realpath(home_env, home_real) != NULL) {
@@ -544,10 +780,12 @@ int tr_drop_target_x11_probe(double norm_x, double norm_y, const char *display_i
     }
 
     out->kind = TR_DROP_KIND_APP;
-    snprintf(out->label, sizeof(out->label), "%s", hit.title[0] ? hit.title : app_name);
+    const char *lbl = hit.title[0] ? hit.title : app_name;
+    copy_utf8_trunc(out->label, sizeof(out->label), (const unsigned char *)lbl, strlen(lbl));
 
 done:
     x11.XCloseDisplay(dpy);
+    if (xres_so) dlclose(xres_so);
     tr_x11_unload(&x11);
     return rc;
 }
@@ -586,10 +824,11 @@ int tr_drop_target_x11_resolve_tracked_window(const char *window_id,
     x11_drop_atoms_t atoms;
     intern_drop_atoms(&x11, dpy, &atoms);
 
+    bool has_stacking = false;
     unsigned long cur_desktop = TR_X11_ALL_DESKTOPS;
     tr_x11_win_info_t *infos = NULL;
     size_t count = 0;
-    if (!load_stacking_infos(&x11, dpy, root, &atoms, &cur_desktop, &infos, &count)) {
+    if (!load_stacking_infos(&x11, dpy, root, &atoms, true, &has_stacking, &cur_desktop, &infos, &count)) {
         goto done;
     }
 
@@ -644,4 +883,82 @@ done:
     x11.XCloseDisplay(dpy);
     tr_x11_unload(&x11);
     return rc;
+}
+
+bool tr_drop_target_x11_window_can_paste(const char *window_id,
+                                         double norm_x, double norm_y,
+                                         const char *display_id) {
+    unsigned long target_id = 0;
+    if (!parse_window_id(window_id, &target_id) || !isfinite(norm_x) || !isfinite(norm_y)) {
+        return false;
+    }
+    if (norm_x < 0.0) norm_x = 0.0;
+    if (norm_x > 1.0) norm_x = 1.0;
+    if (norm_y < 0.0) norm_y = 0.0;
+    if (norm_y > 1.0) norm_y = 1.0;
+
+    tr_x11_libs_t x11;
+    if (!tr_x11_load(&x11)) {
+        return false;
+    }
+    tr_x11_install_error_handler(&x11);
+
+    Display *dpy = x11.XOpenDisplay(NULL);
+    if (!dpy) {
+        tr_x11_unload(&x11);
+        return false;
+    }
+
+    bool ok = false;
+    int scr = x11.XDefaultScreen(dpy);
+    Window root = x11.XRootWindow(dpy, scr);
+
+    x11_drop_atoms_t atoms;
+    intern_drop_atoms(&x11, dpy, &atoms);
+
+    unsigned long active_win = 0;
+    if (!read_cardinal32(&x11, dpy, root, atoms.active_window, &active_win) ||
+        active_win != target_id) {
+        goto done;
+    }
+
+    x11_mon_t mons[TR_X11_MAX_MONITORS];
+    int mon_n = list_monitors_on_dpy(&x11, dpy, mons, TR_X11_MAX_MONITORS);
+    const x11_mon_t *mon = select_monitor(mons, mon_n, display_id);
+    if (!mon) {
+        goto done;
+    }
+
+    bool has_stacking = false;
+    unsigned long cur_desktop = TR_X11_ALL_DESKTOPS;
+    tr_x11_win_info_t *infos = NULL;
+    size_t count = 0;
+    if (!load_stacking_infos(&x11, dpy, root, &atoms, false, &has_stacking,
+                             &cur_desktop, &infos, &count) || !has_stacking) {
+        free(infos);
+        goto done;
+    }
+
+    const tr_x11_win_info_t *target = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        if (infos[i].window_id == target_id) {
+            target = &infos[i];
+            break;
+        }
+    }
+
+    double px = 0.0, py = 0.0;
+    norm_to_mon_point(mon, norm_x, norm_y, &px, &py);
+    if (target && tr_drop_target_x11_win_visible(target, cur_desktop) &&
+        point_in_win(target, px, py) &&
+        !tr_drop_target_x11_has_occluder(infos, count, cur_desktop, target_id, px, py) &&
+        !root_tree_has_occluder(&x11, dpy, root, target_id, px, py)) {
+        ok = true;
+    }
+
+    free(infos);
+done:
+    x11.XCloseDisplay(dpy);
+    tr_x11_unload(&x11);
+    return ok;
 }

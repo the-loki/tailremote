@@ -8,6 +8,7 @@
 #include "util/tr_x11_abi.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
@@ -77,6 +78,43 @@ static void test_common_helpers(void) {
     /* Outside HOME (/tmp) must be rejected. */
     CHECK(chdir("/tmp") == 0);
     CHECK(!tr_drop_target_read_proc_cwd((int)getpid(), home_real, out, sizeof(out)));
+
+    /* HOME="/" must stay fail-closed (reject /tmp). */
+    CHECK(!tr_drop_target_read_proc_cwd((int)getpid(), "/", out, sizeof(out)));
+
+    /* Sensitive subdirectories under HOME must be rejected. */
+    static const char *const k_sens[] = {
+        ".ssh",
+        ".gnupg",
+        ".config",
+        ".config/autostart",
+        ".local",
+        ".local/share",
+        ".local/share/applications",
+    };
+    for (size_t i = 0; i < sizeof(k_sens) / sizeof(k_sens[0]); ++i) {
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", home_dir, k_sens[i]);
+        CHECK(mkdir(sp, 0700) == 0);
+    }
+    static const char *const k_blocked[] = {
+        ".ssh",
+        ".gnupg",
+        ".config/autostart",
+        ".local/share/applications",
+    };
+    for (size_t i = 0; i < sizeof(k_blocked) / sizeof(k_blocked[0]); ++i) {
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", home_dir, k_blocked[i]);
+        CHECK(chdir(sp) == 0);
+        CHECK(!tr_drop_target_read_proc_cwd((int)getpid(), home_real, out, sizeof(out)));
+    }
+    CHECK(chdir("/tmp") == 0);
+    for (size_t i = sizeof(k_sens) / sizeof(k_sens[0]); i-- > 0; ) {
+        char sp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", home_dir, k_sens[i]);
+        rmdir(sp);
+    }
 
     /* Child shell cwd under HOME succeeds even when parent is in /tmp. */
     int pfd[2];
@@ -369,7 +407,7 @@ static void test_xvfb_xfwm4_live(void) {
                                                 dt.win_w, dt.win_h,
                                                 &rnx, &rny, rdisp, sizeof(rdisp)) == -1);
 
-    /* 5. xfce4-terminal with child cwd inside HOME -> TR_DROP_KIND_FOLDER; outside HOME -> TR_DROP_KIND_APP. */
+    /* 5. Forged WM_CLASS=xfce4-terminal from non-terminal exe must NOT become FOLDER. */
     char home_tmpl[] = "/tmp/tr_term_home_XXXXXX";
     char *home_dir = mkdtemp(home_tmpl);
     CHECK(home_dir != NULL);
@@ -386,7 +424,7 @@ static void test_xvfb_xfwm4_live(void) {
 
     char orig_cwd[PATH_MAX];
     CHECK(getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
-    CHECK(chdir("/tmp") == 0);
+    CHECK(chdir(work_dir) == 0);
 
     Window term = create_test_window(&x11, dpy, root, 620, 140, 320, 220,
                                      "xfce4-terminal", "Xfce4-terminal", "Terminal", false);
@@ -397,38 +435,183 @@ static void test_xvfb_xfwm4_live(void) {
     usleep(80000);
     int fx = 0, fy = 0, fw = 0, fh = 0;
     get_win_root_rect(&x11, dpy, root, term, &fx, &fy, &fw, &fh);
-    double term_nx = (double)(fx + fw / 2) / (double)root_w;
-    double term_ny = (double)(fy + fh / 2) / (double)root_h;
+    double term_nx = (double)(fx + fw / 2) / (double)(root_w - 1);
+    double term_ny = (double)(fy + fh / 2) / (double)(root_h - 1);
 
-    /* Outside HOME -> must NOT resolve to TR_DROP_KIND_FOLDER. */
+    /* Current process exe is test_x11_drop_target (not in terminal allowlist) -> must stay APP. */
     CHECK(tr_drop_target_probe(term_nx, term_ny, NULL, &dt) == 0);
     CHECK(dt.kind == TR_DROP_KIND_APP);
 
-    /* Spawn child in work_dir (inside HOME) -> resolves to TR_DROP_KIND_FOLDER. */
+    /* 6. Real helper process whose /proc/<pid>/exe basename is "xfce4-terminal" + matching XRes PID. */
+    char bin_tmpl[] = "/tmp/tr_term_bin_XXXXXX";
+    char *bin_dir = mkdtemp(bin_tmpl);
+    CHECK(bin_dir != NULL);
+    char fake_term_exe[PATH_MAX];
+    snprintf(fake_term_exe, sizeof(fake_term_exe), "%s/xfce4-terminal", bin_dir);
+    {
+        int src_fd = open("/proc/self/exe", O_RDONLY);
+        CHECK(src_fd >= 0);
+        int dst_fd = open(fake_term_exe, O_WRONLY | O_CREAT | O_TRUNC, 0700);
+        CHECK(dst_fd >= 0);
+        char copy_buf[16384];
+        ssize_t rn;
+        while ((rn = read(src_fd, copy_buf, sizeof(copy_buf))) > 0) {
+            ssize_t off = 0;
+            while (off < rn) {
+                ssize_t wn = write(dst_fd, copy_buf + off, (size_t)(rn - off));
+                CHECK(wn > 0);
+                off += wn;
+            }
+        }
+        CHECK(rn == 0);
+        close(dst_fd);
+        close(src_fd);
+    }
+
     int pfd[2];
     CHECK(pipe(pfd) == 0);
     pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
         close(pfd[0]);
-        if (chdir(work_dir) != 0) _exit(2);
-        char c = 'R';
-        if (write(pfd[1], &c, 1) != 1) _exit(3);
-        pause();
-        _exit(0);
+        char fd_arg[16];
+        snprintf(fd_arg, sizeof(fd_arg), "%d", pfd[1]);
+        execl(fake_term_exe, "xfce4-terminal", "--fake-terminal", fd_arg, work_dir, (char *)NULL);
+        _exit(127);
     }
     close(pfd[1]);
-    char ready = 0;
-    CHECK(read(pfd[0], &ready, 1) == 1 && ready == 'R');
+    char win_msg[64] = {0};
+    ssize_t wmn = read(pfd[0], win_msg, sizeof(win_msg) - 1);
     close(pfd[0]);
+    CHECK(wmn > 0);
+    Window real_term = (Window)strtoul(win_msg, NULL, 16);
+    CHECK(real_term != 0);
+    CHECK(wait_for_window_in_stack(&x11, dpy, root, real_term));
+    x11.XMoveResizeWindow(dpy, real_term, 620, 140, 320, 220);
+    x11.XRaiseWindow(dpy, real_term);
+    x11.XSync(dpy, 0);
+    usleep(80000);
+    int rtx = 0, rty = 0, rtw = 0, rth = 0;
+    get_win_root_rect(&x11, dpy, root, real_term, &rtx, &rty, &rtw, &rth);
+    double rterm_nx = (double)(rtx + rtw / 2) / (double)(root_w - 1);
+    double rterm_ny = (double)(rty + rth / 2) / (double)(root_h - 1);
 
-    CHECK(tr_drop_target_probe(term_nx, term_ny, NULL, &dt) == 0);
+    CHECK(tr_drop_target_probe(rterm_nx, rterm_ny, NULL, &dt) == 0);
     CHECK(dt.kind == TR_DROP_KIND_FOLDER);
     CHECK(strcmp(dt.path, work_real) == 0);
     CHECK(strcmp(dt.label, "workspace") == 0);
+    char expected_rt_id[64];
+    snprintf(expected_rt_id, sizeof(expected_rt_id), "0x%lx", real_term);
+    CHECK(strcmp(dt.window_id, expected_rt_id) == 0);
+
+    /* Spoofing _NET_WM_PID to parent's PID must fail XResQueryClientIds verification. */
+    set_window_cardinal(&x11, dpy, real_term, "_NET_WM_PID", (unsigned long)getpid());
+    x11.XSync(dpy, 0);
+    CHECK(tr_drop_target_probe(rterm_nx, rterm_ny, NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP);
+    set_window_cardinal(&x11, dpy, real_term, "_NET_WM_PID", (unsigned long)child);
+    x11.XSync(dpy, 0);
+
+    /* override_redirect popup covering real_term must block FOLDER upgrade and can_paste! */
+    XSetWindowAttributes or_attrs;
+    memset(&or_attrs, 0, sizeof(or_attrs));
+    or_attrs.override_redirect = 1;
+    or_attrs.background_pixel = 0x00FF0000UL;
+    Window popup = x11.XCreateWindow(dpy, root, rtx, rty, (unsigned)rtw, (unsigned)rth, 0,
+                                     TR_X11_COPY_FROM_PARENT, TR_X11_INPUT_OUTPUT,
+                                     NULL, (1L << 1) | (1L << 9), &or_attrs);
+    x11.XMapWindow(dpy, popup);
+    x11.XRaiseWindow(dpy, popup);
+    x11.XSync(dpy, 0);
+    usleep(40000);
+    CHECK(tr_drop_target_probe(rterm_nx, rterm_ny, NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP);
+
+    /* 7. window_can_paste checks _NET_ACTIVE_WINDOW and override_redirect occlusion. */
+    Atom active_atom = x11.XInternAtom(dpy, "_NET_ACTIVE_WINDOW", 0);
+    Atom window_type = x11.XInternAtom(dpy, "WINDOW", 0);
+    char rt_id[64];
+    snprintf(rt_id, sizeof(rt_id), "0x%lx", real_term);
+    x11.XChangeProperty(dpy, root, active_atom, window_type, 32, TR_X11_PROP_MODE_REPLACE,
+                        (const unsigned char *)&real_term, 1);
+    x11.XSync(dpy, 0);
+    /* Still covered by override_redirect popup -> must be false. */
+    CHECK(!tr_drop_target_x11_window_can_paste(rt_id, rterm_nx, rterm_ny, NULL));
+
+    x11.XDestroyWindow(dpy, popup);
+    x11.XSync(dpy, 0);
+    usleep(40000);
+    /* Unobstructed AND active -> must be true. */
+    CHECK(tr_drop_target_x11_window_can_paste(rt_id, rterm_nx, rterm_ny, NULL));
+
+    /* Active window switched away -> must be false. */
+    x11.XChangeProperty(dpy, root, active_atom, window_type, 32, TR_X11_PROP_MODE_REPLACE,
+                        (const unsigned char *)&thunar, 1);
+    x11.XSync(dpy, 0);
+    CHECK(!tr_drop_target_x11_window_can_paste(rt_id, rterm_nx, rterm_ny, NULL));
+
+    /* 8. Fullscreen right/bottom edge (norm_x=1.0, norm_y=1.0) must hit window, not fall off. */
+    Window full = create_test_window(&x11, dpy, root, 0, 0, root_w, root_h,
+                                     "thunar", "Thunar", "Full", false);
+    CHECK(wait_for_window_in_stack(&x11, dpy, root, full));
+    x11.XMoveResizeWindow(dpy, full, 0, 0, (unsigned)root_w, (unsigned)root_h);
+    x11.XRaiseWindow(dpy, full);
+    x11.XSync(dpy, 0);
+    usleep(80000);
+    CHECK(tr_drop_target_probe(1.0, 1.0, NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP && strcmp(dt.label, "Thunar") == 0);
+    CHECK(tr_drop_target_probe(1.0, 0.5, NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP && strcmp(dt.label, "Thunar") == 0);
+    CHECK(tr_drop_target_probe(0.5, 1.0, NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP && strcmp(dt.label, "Thunar") == 0);
+    x11.XDestroyWindow(dpy, full);
+
+    /* 9. Long UTF-8 _NET_WM_NAME (>512 bytes of CJK + emoji) must stay valid UTF-8 after truncation. */
+    char long_title[640];
+    size_t tp = 0;
+    const char *utf8_unit = "\xE4\xB8\xAD\xF0\x9F\x9A\x80"; /* "中🚀" = 3 + 4 = 7 bytes */
+    while (tp + 7 < sizeof(long_title) - 1) {
+        memcpy(long_title + tp, utf8_unit, 7);
+        tp += 7;
+    }
+    long_title[tp] = '\0';
+    Window uwin = create_test_window(&x11, dpy, root, 40, 40, 260, 180,
+                                     "myapp", "MyApp", NULL, false);
+    Atom nwm_name = x11.XInternAtom(dpy, "_NET_WM_NAME", 0);
+    Atom utf8_atom = x11.XInternAtom(dpy, "UTF8_STRING", 0);
+    x11.XChangeProperty(dpy, uwin, nwm_name, utf8_atom, 8, TR_X11_PROP_MODE_REPLACE,
+                        (const unsigned char *)long_title, (int)tp);
+    CHECK(wait_for_window_in_stack(&x11, dpy, root, uwin));
+    x11.XMoveResizeWindow(dpy, uwin, 40, 40, 260, 180);
+    x11.XRaiseWindow(dpy, uwin);
+    x11.XSync(dpy, 0);
+    usleep(80000);
+    int ux = 0, uy = 0, uw = 0, uh = 0;
+    get_win_root_rect(&x11, dpy, root, uwin, &ux, &uy, &uw, &uh);
+    CHECK(tr_drop_target_probe((double)(ux + uw / 2) / (double)(root_w - 1),
+                               (double)(uy + uh / 2) / (double)(root_h - 1), NULL, &dt) == 0);
+    CHECK(dt.kind == TR_DROP_KIND_APP && dt.label[0] != '\0');
+    char expected_u_id[64];
+    snprintf(expected_u_id, sizeof(expected_u_id), "0x%lx", uwin);
+    CHECK(strcmp(dt.window_id, expected_u_id) == 0);
+    /* Verify label is valid UTF-8 (no split multibyte sequence at end). */
+    size_t lpos = 0;
+    size_t llen = strlen(dt.label);
+    while (lpos < llen) {
+        unsigned char c = (unsigned char)dt.label[lpos];
+        size_t clen = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 0;
+        CHECK(clen > 0 && lpos + clen <= llen);
+        for (size_t k = 1; k < clen; ++k) {
+            CHECK(((unsigned char)dt.label[lpos + k] & 0xC0) == 0x80);
+        }
+        lpos += clen;
+    }
+    x11.XDestroyWindow(dpy, uwin);
 
     kill(child, SIGTERM);
     waitpid(child, NULL, 0);
+    unlink(fake_term_exe);
+    rmdir(bin_dir);
 
     /* Restore HOME & cwd */
     CHECK(chdir(orig_cwd) == 0);
@@ -459,7 +642,35 @@ static void test_xvfb_xfwm4_live(void) {
     tr_x11_unload(&x11);
 }
 
-int main(void) {
+static int run_fake_terminal_helper(const char *fd_str, const char *work_dir) {
+    int ready_fd = atoi(fd_str);
+    if (chdir(work_dir) != 0) return 2;
+    tr_x11_libs_t x11;
+    if (!tr_x11_load(&x11)) return 3;
+    Display *dpy = x11.XOpenDisplay(NULL);
+    if (!dpy) { tr_x11_unload(&x11); return 4; }
+    int scr = x11.XDefaultScreen(dpy);
+    Window root = x11.XRootWindow(dpy, scr);
+    Window win = create_test_window(&x11, dpy, root, 620, 140, 320, 220,
+                                    "xfce4-terminal", "Xfce4-terminal", "Terminal", false);
+    char msg[64];
+    int n = snprintf(msg, sizeof(msg), "0x%lx", win);
+    if (n > 0) {
+        ssize_t wr = write(ready_fd, msg, (size_t)n);
+        (void)wr;
+    }
+    close(ready_fd);
+    pause();
+    x11.XDestroyWindow(dpy, win);
+    x11.XCloseDisplay(dpy);
+    tr_x11_unload(&x11);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--fake-terminal") == 0) {
+        return run_fake_terminal_helper(argv[2], argv[3]);
+    }
     test_common_helpers();
     test_pure_stacking_hit_and_occlusion();
     test_xvfb_xfwm4_live();

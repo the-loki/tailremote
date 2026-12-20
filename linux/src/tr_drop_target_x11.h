@@ -46,6 +46,14 @@ int tr_drop_target_x11_resolve_tracked_window(const char *window_id,
                                               double *out_nx, double *out_ny,
                                               char *out_display, size_t out_display_cap);
 
+/* Returns true only when window_id is valid, _NET_ACTIVE_WINDOW matches,
+ * _NET_CLIENT_LIST_STACKING exists (no _NET_CLIENT_LIST fallback), target is
+ * visible on current desktop, and neither stacking nor XQueryTree root
+ * InputOutput windows (including override_redirect) occlude (norm_x, norm_y). */
+bool tr_drop_target_x11_window_can_paste(const char *window_id,
+                                         double norm_x, double norm_y,
+                                         const char *display_id);
+
 #ifdef __cplusplus
 }
 #endif

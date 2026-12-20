@@ -58,6 +58,8 @@ static void test_x11_abi_load_unload(void) {
     CHECK(x11.XGetWindowProperty != NULL);
     CHECK(x11.XChangeProperty != NULL);
     CHECK(x11.XDeleteProperty != NULL);
+    CHECK(x11.XGetSelectionOwner != NULL);
+    CHECK(x11.XConvertSelection != NULL);
     CHECK(x11.XGetTextProperty != NULL);
     CHECK(x11.XFreeStringList != NULL);
     CHECK(x11.XGetWMName != NULL);
@@ -470,9 +472,325 @@ static void test_xvfb_capture_live(void) {
     tr_x11_unload(&x11);
 }
 
+static void test_ximage_format_and_conversion(void) {
+    uint8_t dst[2 * 4 * 2];
+    XImage img;
+
+    /* 32bpp LSB_FIRST BGRX */
+    uint8_t bgrx[2 * 8] = {
+        0x11, 0x22, 0x33, 0xAA,  0x44, 0x55, 0x66, 0xBB,
+        0x77, 0x88, 0x99, 0xCC,  0xDD, 0xEE, 0xFF, 0x00,
+    };
+    memset(&img, 0, sizeof(img));
+    img.width = 2; img.height = 2;
+    img.depth = 24; img.bits_per_pixel = 32;
+    img.byte_order = TR_X11_LSB_FIRST;
+    img.bytes_per_line = 8;
+    img.red_mask = 0x00FF0000UL; img.green_mask = 0x0000FF00UL; img.blue_mask = 0x000000FFUL;
+    /* Format check must work before data is allocated (XShmCreateImage) */
+    CHECK(tr_x11_image_format_supported(&img));
+    img.data = (char *)bgrx;
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_x11_convert_ximage_to_xrgb8888(&img, dst, 8));
+    CHECK(memcmp(dst, bgrx, sizeof(bgrx)) == 0);
+
+    /* 32bpp LSB_FIRST RGBX (red_mask=0x000000FF) -> converted to BGRX */
+    uint8_t rgbx[8] = {0x33, 0x22, 0x11, 0x00, 0x66, 0x55, 0x44, 0x00};
+    img.height = 1; img.data = (char *)rgbx;
+    img.red_mask = 0x000000FFUL; img.blue_mask = 0x00FF0000UL;
+    CHECK(tr_x11_image_format_supported(&img));
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_x11_convert_ximage_to_xrgb8888(&img, dst, 8));
+    CHECK(dst[0] == 0x11 && dst[1] == 0x22 && dst[2] == 0x33 && dst[3] == 0xFF);
+    CHECK(dst[4] == 0x44 && dst[5] == 0x55 && dst[6] == 0x66 && dst[7] == 0xFF);
+
+    /* 24bpp packed LSB_FIRST, red_mask=0x00FF0000 -> [B, G, R] bytes in memory */
+    uint8_t bgr24[7] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x99};
+    img.bits_per_pixel = 24; img.bytes_per_line = 7; img.data = (char *)bgr24;
+    img.red_mask = 0x00FF0000UL; img.blue_mask = 0x000000FFUL;
+    CHECK(tr_x11_image_format_supported(&img));
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_x11_convert_ximage_to_xrgb8888(&img, dst, 8));
+    CHECK(dst[0] == 0x10 && dst[1] == 0x20 && dst[2] == 0x30 && dst[3] == 0xFF);
+    CHECK(dst[4] == 0x40 && dst[5] == 0x50 && dst[6] == 0x60 && dst[7] == 0xFF);
+
+    /* 24bpp packed LSB_FIRST, red_mask=0x000000FF -> [R, G, B] bytes in memory */
+    uint8_t rgb24[6] = {0x30, 0x20, 0x10, 0x60, 0x50, 0x40};
+    img.bytes_per_line = 6; img.data = (char *)rgb24;
+    img.red_mask = 0x000000FFUL; img.blue_mask = 0x00FF0000UL;
+    CHECK(tr_x11_image_format_supported(&img));
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_x11_convert_ximage_to_xrgb8888(&img, dst, 8));
+    CHECK(dst[0] == 0x10 && dst[1] == 0x20 && dst[2] == 0x30 && dst[3] == 0xFF);
+    CHECK(dst[4] == 0x40 && dst[5] == 0x50 && dst[6] == 0x60 && dst[7] == 0xFF);
+
+    /* Unsupported formats rejected cleanly */
+    CHECK(!tr_x11_image_format_supported(NULL));
+    img.depth = 16; img.bits_per_pixel = 16;
+    CHECK(!tr_x11_image_format_supported(&img));
+    CHECK(!tr_x11_convert_ximage_to_xrgb8888(&img, dst, 8));
+
+    img.depth = 24; img.bits_per_pixel = 32; img.bytes_per_line = 8;
+    img.byte_order = TR_X11_MSB_FIRST;
+    CHECK(!tr_x11_image_format_supported(&img));
+
+    img.byte_order = TR_X11_LSB_FIRST;
+    img.red_mask = 0x0000FF00UL;
+    CHECK(!tr_x11_image_format_supported(&img));
+
+    img.red_mask = 0x00FF0000UL; img.green_mask = 0x0000FF00UL; img.blue_mask = 0x000000FFUL;
+    img.bytes_per_line = 4; /* too narrow for width=2 */
+    CHECK(!tr_x11_image_format_supported(&img));
+
+    /* #69-3: huge width must not trigger signed int overflow UB */
+    img.width = 0x20000000; img.height = 1; img.bits_per_pixel = 32;
+    img.bytes_per_line = 0x7FFFFFFF;
+    CHECK(!tr_x11_image_format_supported(&img));
+    img.width = 0x30000000; img.bits_per_pixel = 24;
+    img.bytes_per_line = 0x7FFFFFFF;
+    CHECK(!tr_x11_image_format_supported(&img));
+}
+
+typedef struct {
+    int width;
+    int height;
+    int depth;
+    int bpp;
+    int shm_attach_calls;
+    int getimage_calls;
+    bool fail_old_size;
+    int frames_old;
+    int frames_new;
+    uint8_t new_b, new_g, new_r;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} fake_x11_state_t;
+
+static fake_x11_state_t g_fake_x11;
+
+static int fake_destroy_image(XImage *img) {
+    if (img) {
+        free(img->data);
+        free(img);
+    }
+    return 1;
+}
+
+static Display *fake_open_display(const char *name) { (void)name; return (Display *)&g_fake_x11; }
+static int fake_close_display(Display *dpy) { (void)dpy; return 0; }
+static int fake_default_screen(Display *dpy) { (void)dpy; return 0; }
+static Window fake_root_window(Display *dpy, int scr) { (void)dpy; (void)scr; return 1; }
+static int fake_display_width(Display *dpy, int scr) {
+    (void)dpy; (void)scr;
+    pthread_mutex_lock(&g_fake_x11.mu);
+    int w = g_fake_x11.width;
+    pthread_mutex_unlock(&g_fake_x11.mu);
+    return w;
+}
+static int fake_display_height(Display *dpy, int scr) {
+    (void)dpy; (void)scr;
+    pthread_mutex_lock(&g_fake_x11.mu);
+    int h = g_fake_x11.height;
+    pthread_mutex_unlock(&g_fake_x11.mu);
+    return h;
+}
+static int fake_default_depth(Display *dpy, int scr) { (void)dpy; (void)scr; return g_fake_x11.depth; }
+static Visual *fake_default_visual(Display *dpy, int scr) { (void)dpy; (void)scr; return NULL; }
+static int fake_sync(Display *dpy, Bool discard) { (void)dpy; (void)discard; return 1; }
+static Bool fake_shm_query(Display *dpy) { (void)dpy; return 1; }
+static Bool fake_shm_attach(Display *dpy, XShmSegmentInfo *seg) {
+    (void)dpy; (void)seg;
+    g_fake_x11.shm_attach_calls++;
+    return 1;
+}
+static Bool fake_shm_detach(Display *dpy, XShmSegmentInfo *seg) { (void)dpy; (void)seg; return 1; }
+static XImage *fake_make_img(unsigned int w, unsigned int h, bool alloc_data) {
+    XImage *img = (XImage *)calloc(1, sizeof(*img));
+    CHECK(img != NULL);
+    img->width = (int)w;
+    img->height = (int)h;
+    img->depth = g_fake_x11.depth;
+    img->bits_per_pixel = g_fake_x11.bpp;
+    img->byte_order = TR_X11_LSB_FIRST;
+    img->bytes_per_line = (int)w * (g_fake_x11.bpp / 8);
+    img->red_mask = 0x00FF0000UL;
+    img->green_mask = 0x0000FF00UL;
+    img->blue_mask = 0x000000FFUL;
+    img->f.destroy_image = fake_destroy_image;
+    if (alloc_data) {
+        img->data = (char *)calloc((size_t)img->bytes_per_line * h, 1);
+        CHECK(img->data != NULL);
+    }
+    return img;
+}
+static XImage *fake_shm_create_image(Display *dpy, Visual *vis, unsigned int depth, int fmt,
+                                     char *data, XShmSegmentInfo *seg,
+                                     unsigned int w, unsigned int h) {
+    (void)dpy; (void)vis; (void)depth; (void)fmt; (void)data; (void)seg;
+    return fake_make_img(w, h, false);
+}
+static Bool fake_shm_get_image(Display *dpy, Drawable d, XImage *img, int x, int y, unsigned long pm) {
+    (void)dpy; (void)d; (void)x; (void)y; (void)pm;
+    pthread_mutex_lock(&g_fake_x11.mu);
+    bool mismatch = (img->width != g_fake_x11.width || img->height != g_fake_x11.height);
+    pthread_mutex_unlock(&g_fake_x11.mu);
+    if (mismatch) {
+        return 0; /* Simulate BadMatch after resolution change */
+    }
+    uint8_t b = (img->width == 20) ? 0x66 : 0x33;
+    uint8_t g = (img->width == 20) ? 0x55 : 0x22;
+    uint8_t r = (img->width == 20) ? 0x44 : 0x11;
+    for (int row = 0; row < img->height; row++) {
+        uint8_t *p = (uint8_t *)img->data + (size_t)row * (size_t)img->bytes_per_line;
+        for (int col = 0; col < img->width; col++) {
+            p[col * 4 + 0] = b; p[col * 4 + 1] = g; p[col * 4 + 2] = r; p[col * 4 + 3] = 0xFF;
+        }
+    }
+    return 1;
+}
+static XImage *fake_get_image(Display *dpy, Drawable d, int x, int y, unsigned int w, unsigned int h,
+                              unsigned long pm, int fmt) {
+    (void)dpy; (void)d; (void)x; (void)y; (void)pm; (void)fmt;
+    g_fake_x11.getimage_calls++;
+    return fake_make_img(w, h, true);
+}
+
+static void on_fake_frame(const tr_frame_t *f, void *ud) {
+    fake_x11_state_t *st = (fake_x11_state_t *)ud;
+    if (!f || !f->shm_data) return;
+    pthread_mutex_lock(&st->mu);
+    if (f->width == 16 && f->height == 12) {
+        st->frames_old++;
+        if (st->frames_old == 1 && !st->fail_old_size) {
+            /* Trigger resolution resize mid-stream */
+            st->width = 20;
+            st->height = 8;
+            st->fail_old_size = true;
+        }
+    } else if (f->width == 20 && f->height == 8) {
+        st->new_b = f->shm_data[0];
+        st->new_g = f->shm_data[1];
+        st->new_r = f->shm_data[2];
+        st->frames_new++;
+    }
+    pthread_cond_broadcast(&st->cv);
+    pthread_mutex_unlock(&st->mu);
+}
+
+static Status fake_get_root_attrs(Display *dpy, Window w, XWindowAttributes *attr) {
+    (void)dpy; (void)w;
+    if (!attr) return 0;
+    memset(attr, 0, sizeof(*attr));
+    attr->width = 1920;
+    attr->height = 1080;
+    return 1;
+}
+
+static void test_live_root_attrs_override_cached_size(void) {
+    /* #69-1: cached XDisplayWidth/Height returns stale 1280x720 while root is 1920x1080 */
+    tr_x11_libs_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.XDefaultScreen = fake_default_screen;
+    fake.XRootWindow = fake_root_window;
+    fake.XDisplayWidth = fake_display_width;
+    fake.XDisplayHeight = fake_display_height;
+    fake.XGetWindowAttributes = fake_get_root_attrs;
+
+    memset(&g_fake_x11, 0, sizeof(g_fake_x11));
+    g_fake_x11.width = 1280;
+    g_fake_x11.height = 720;
+    pthread_mutex_init(&g_fake_x11.mu, NULL);
+
+    tr_display_t disps[4];
+    int n = tr_capture_x11_list_displays_on_dpy(&fake, (Display *)&g_fake_x11, disps, 4);
+    CHECK(n == 1);
+    CHECK(disps[0].width == 1920 && disps[0].height == 1080);
+
+    /* Fallback to cached XDisplayWidth/Height when XGetWindowAttributes is absent */
+    fake.XGetWindowAttributes = NULL;
+    n = tr_capture_x11_list_displays_on_dpy(&fake, (Display *)&g_fake_x11, disps, 4);
+    CHECK(n == 1);
+    CHECK(disps[0].width == 1280 && disps[0].height == 720);
+
+    pthread_mutex_destroy(&g_fake_x11.mu);
+}
+
+static void test_capture_resize_recovery_and_bad_format(void) {
+    tr_x11_libs_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.has_shm = true;
+    fake.XOpenDisplay = fake_open_display;
+    fake.XCloseDisplay = fake_close_display;
+    fake.XDefaultScreen = fake_default_screen;
+    fake.XRootWindow = fake_root_window;
+    fake.XDisplayWidth = fake_display_width;
+    fake.XDisplayHeight = fake_display_height;
+    fake.XDefaultDepth = fake_default_depth;
+    fake.XDefaultVisual = fake_default_visual;
+    fake.XSync = fake_sync;
+    fake.XShmQueryExtension = fake_shm_query;
+    fake.XShmAttach = fake_shm_attach;
+    fake.XShmDetach = fake_shm_detach;
+    fake.XShmCreateImage = fake_shm_create_image;
+    fake.XShmGetImage = fake_shm_get_image;
+    fake.XGetImage = fake_get_image;
+    fake.XDestroyImage = fake_destroy_image;
+
+    /* 1. Resize recovery: 16x12 -> 20x8 must re-enumerate and rebuild XShm */
+    memset(&g_fake_x11, 0, sizeof(g_fake_x11));
+    g_fake_x11.width = 16; g_fake_x11.height = 12;
+    g_fake_x11.depth = 24; g_fake_x11.bpp = 32;
+    pthread_mutex_init(&g_fake_x11.mu, NULL);
+    pthread_cond_init(&g_fake_x11.cv, NULL);
+
+    tr_capture_x11_t *cap = tr_capture_x11_create(NULL, 60, on_fake_frame, &g_fake_x11);
+    CHECK(cap != NULL);
+    CHECK(tr_capture_x11_start_with_libs(cap, &fake) == 0);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 3;
+    pthread_mutex_lock(&g_fake_x11.mu);
+    while (g_fake_x11.frames_new < 1) {
+        if (pthread_cond_timedwait(&g_fake_x11.cv, &g_fake_x11.mu, &ts) != 0) break;
+    }
+    pthread_mutex_unlock(&g_fake_x11.mu);
+
+    tr_capture_x11_stop(cap);
+    tr_capture_x11_destroy(cap);
+    CHECK(g_fake_x11.frames_old >= 1);
+    CHECK(g_fake_x11.frames_new >= 1);
+    CHECK(g_fake_x11.shm_attach_calls >= 2);
+    CHECK(g_fake_x11.new_b == 0x66 && g_fake_x11.new_g == 0x55 && g_fake_x11.new_r == 0x44);
+    pthread_cond_destroy(&g_fake_x11.cv);
+    pthread_mutex_destroy(&g_fake_x11.mu);
+
+    /* 2. Unsupported 16bpp format: skip XShmAttach and exit without spinning */
+    memset(&g_fake_x11, 0, sizeof(g_fake_x11));
+    g_fake_x11.width = 16; g_fake_x11.height = 12;
+    g_fake_x11.depth = 16; g_fake_x11.bpp = 16;
+    pthread_mutex_init(&g_fake_x11.mu, NULL);
+    pthread_cond_init(&g_fake_x11.cv, NULL);
+
+    cap = tr_capture_x11_create(NULL, 60, on_fake_frame, &g_fake_x11);
+    CHECK(cap != NULL);
+    CHECK(tr_capture_x11_start_with_libs(cap, &fake) == 0);
+    usleep(200000); /* Long enough that a 50ms retry loop would call XGetImage >= 3 times */
+    tr_capture_x11_stop(cap);
+    tr_capture_x11_destroy(cap);
+    CHECK(g_fake_x11.shm_attach_calls == 0);
+    CHECK(g_fake_x11.getimage_calls == 1);
+    CHECK(g_fake_x11.frames_old == 0 && g_fake_x11.frames_new == 0);
+    pthread_cond_destroy(&g_fake_x11.cv);
+    pthread_mutex_destroy(&g_fake_x11.mu);
+}
+
 int main(void) {
     test_x11_abi_load_unload();
     test_clip_rect_to_root();
+    test_ximage_format_and_conversion();
+    test_live_root_attrs_override_cached_size();
+    test_capture_resize_recovery_and_bad_format();
     test_select_display_and_norm_pos();
     test_composite_cursor_argb();
     test_xvfb_capture_live();

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -20,7 +21,7 @@
 enum {
     TR_CLIP_TIMEOUT_MS   = 1500,
     TR_CLIP_MAX_BYTES    = 16 * 1024 * 1024, /* 16 MiB cap */
-    TR_CLIP_TYPES_CAP    = 8192,
+    TR_CLIP_TYPES_CAP    = 65536,
 };
 
 static int64_t monotonic_ms(void) {
@@ -97,19 +98,43 @@ static int run_capture_stdout(const char *const argv[], int timeout_ms, size_t m
     return 0;
 }
 
-static bool mime_list_contains(const char *list, const char *target) {
-    if (!list || !target) {
-        return false;
+static bool is_ascii_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static bool mime_line_matches(const char *line, size_t line_len,
+                              const char *target, bool strip_params) {
+    while (line_len > 0 && is_ascii_ws((unsigned char)*line)) {
+        ++line;
+        --line_len;
+    }
+    while (line_len > 0 && is_ascii_ws((unsigned char)line[line_len - 1])) {
+        --line_len;
+    }
+    if (strip_params) {
+        const char *semi = (const char *)memchr(line, ';', line_len);
+        if (semi) {
+            line_len = (size_t)(semi - line);
+            while (line_len > 0 && is_ascii_ws((unsigned char)line[line_len - 1])) {
+                --line_len;
+            }
+        }
     }
     const size_t tlen = strlen(target);
+    return line_len == tlen && strncasecmp(line, target, tlen) == 0;
+}
+
+static bool mime_list_contains_len(const char *list, size_t list_len,
+                                   const char *target, bool strip_params) {
+    if (!list || !target || !target[0]) {
+        return false;
+    }
     const char *p = list;
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t line_len = nl ? (size_t)(nl - p) : strlen(p);
-        while (line_len > 0 && (p[line_len - 1] == '\r' || p[line_len - 1] == ' ')) {
-            --line_len;
-        }
-        if (line_len == tlen && strncmp(p, target, tlen) == 0) {
+    const char *end = list + list_len;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (mime_line_matches(p, line_len, target, strip_params)) {
             return true;
         }
         if (!nl) {
@@ -120,42 +145,56 @@ static bool mime_list_contains(const char *list, const char *target) {
     return false;
 }
 
-int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out) {
-    if (tr_display_backend_get() == TR_BACKEND_X11) {
-        return tr_clipboard_x11_read(mime_out, mime_cap, data_out, len_out);
+static bool is_text_mime_name(const char *mime) {
+    if (!mime || !mime[0]) {
+        return false;
     }
+    return strncasecmp(mime, "text/", 5) == 0 ||
+           strcasecmp(mime, "UTF8_STRING") == 0 ||
+           strcasecmp(mime, "STRING") == 0;
+}
+
+static int clipboard_wayland_read_impl(char *mime_out, size_t mime_cap,
+                                       uint8_t **data_out, size_t *len_out,
+                                       bool text_only) {
     if (!data_out || !len_out) {
         return -1;
     }
     *data_out = NULL;
     *len_out = 0;
 
-    /* Probe advertised MIME types first */
+    /* Probe advertised MIME types first; fail closed on timeout, overflow, error, or embedded NUL. */
     const char *list_argv[] = { "wl-paste", "--list-types", NULL };
-    uint8_t *types_buf = NULL;
+    char *types_buf = NULL;
     size_t types_len = 0;
-    const char *chosen_mime = NULL;
+    int list_exit = -1;
+    const int cap_rc = tr_proc_capture(list_argv, 1000, TR_CLIP_TYPES_CAP,
+                                       false, &types_buf, &types_len, &list_exit);
+    if (cap_rc != 0 || list_exit != 0 || !types_buf ||
+        memchr(types_buf, '\0', types_len) != NULL) {
+        free(types_buf);
+        return -1;
+    }
 
-    if (run_capture_stdout(list_argv, 1000, TR_CLIP_TYPES_CAP, &types_buf, &types_len) == 0 &&
-        types_buf != NULL) {
-        const char *types_str = (const char *)types_buf;
-        if (mime_list_contains(types_str, "x-kde-passwordManagerHint")) {
-            free(types_buf);
-            return -1;
-        }
-        /* Respect caller's pre-filled MIME hint if available */
-        if (mime_out && mime_cap > 0 && mime_out[0] != '\0' &&
-            mime_list_contains(types_str, mime_out)) {
-            chosen_mime = mime_out;
-        } else if (mime_list_contains(types_str, "text/plain;charset=utf-8")) {
-            chosen_mime = "text/plain;charset=utf-8";
-        } else if (mime_list_contains(types_str, "text/plain")) {
-            chosen_mime = "text/plain";
-        } else if (mime_list_contains(types_str, "UTF8_STRING")) {
-            chosen_mime = "UTF8_STRING";
-        } else if (mime_list_contains(types_str, "image/png")) {
-            chosen_mime = "image/png";
-        }
+    if (mime_list_contains_len(types_buf, types_len, "x-kde-passwordManagerHint", true)) {
+        free(types_buf);
+        return -1;
+    }
+
+    const char *chosen_mime = NULL;
+    /* Respect caller's pre-filled MIME hint if available (and text-only compatible). */
+    if (mime_out && mime_cap > 0 && mime_out[0] != '\0' &&
+        (!text_only || is_text_mime_name(mime_out)) &&
+        mime_list_contains_len(types_buf, types_len, mime_out, false)) {
+        chosen_mime = mime_out;
+    } else if (mime_list_contains_len(types_buf, types_len, "text/plain;charset=utf-8", false)) {
+        chosen_mime = "text/plain;charset=utf-8";
+    } else if (mime_list_contains_len(types_buf, types_len, "UTF8_STRING", false)) {
+        chosen_mime = "UTF8_STRING";
+    } else if (mime_list_contains_len(types_buf, types_len, "text/plain", false)) {
+        chosen_mime = "text/plain";
+    } else if (!text_only && mime_list_contains_len(types_buf, types_len, "image/png", false)) {
+        chosen_mime = "image/png";
     }
 
     char mime_copy[128] = { 0 };
@@ -165,37 +204,41 @@ int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_
     free(types_buf);
 
     if (mime_copy[0] == '\0') {
-        /* Fallback to plain UTF-8 text attempt */
-        snprintf(mime_copy, sizeof(mime_copy), "%s", "text/plain;charset=utf-8");
+        return -1;
     }
 
-    const bool is_text = (strncmp(mime_copy, "text/", 5) == 0) ||
-                         (strcmp(mime_copy, "UTF8_STRING") == 0);
+    const bool is_text = is_text_mime_name(mime_copy);
     int rc = -1;
     if (is_text) {
         const char *argv[] = { "wl-paste", "--no-newline", "--type", mime_copy, NULL };
         rc = run_capture_stdout(argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES, data_out, len_out);
-        if (rc != 0) {
-            const char *fallback_argv[] = { "wl-paste", "--no-newline", NULL };
-            rc = run_capture_stdout(fallback_argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES,
-                                    data_out, len_out);
-            if (rc == 0) {
-                snprintf(mime_copy, sizeof(mime_copy), "%s", "text/plain;charset=utf-8");
-            }
-        }
     } else {
         const char *argv[] = { "wl-paste", "--type", mime_copy, NULL };
         rc = run_capture_stdout(argv, TR_CLIP_TIMEOUT_MS, TR_CLIP_MAX_BYTES, data_out, len_out);
     }
 
     if (rc == 0 && mime_out && mime_cap > 0) {
-        if (strcmp(mime_copy, "UTF8_STRING") == 0 || strcmp(mime_copy, "text/plain") == 0) {
+        if (strcasecmp(mime_copy, "UTF8_STRING") == 0 || strcasecmp(mime_copy, "text/plain") == 0) {
             snprintf(mime_out, mime_cap, "%s", "text/plain;charset=utf-8");
         } else {
             snprintf(mime_out, mime_cap, "%s", mime_copy);
         }
     }
     return rc;
+}
+
+int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_clipboard_x11_read(mime_out, mime_cap, data_out, len_out);
+    }
+    return clipboard_wayland_read_impl(mime_out, mime_cap, data_out, len_out, false);
+}
+
+int tr_clipboard_read_text(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out) {
+    if (tr_display_backend_get() == TR_BACKEND_X11) {
+        return tr_clipboard_x11_read_text(mime_out, mime_cap, data_out, len_out);
+    }
+    return clipboard_wayland_read_impl(mime_out, mime_cap, data_out, len_out, true);
 }
 
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
@@ -304,7 +347,12 @@ int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len) {
 #ifdef __linux__
         /* Drain any pending SIGPIPE generated by this thread before restoring mask */
         struct timespec zero = { 0, 0 };
-        while (sigtimedwait(&sigpipe_set, NULL, &zero) > 0) {
+        for (;;) {
+            int sr = sigtimedwait(&sigpipe_set, NULL, &zero);
+            if (sr > 0 || (sr < 0 && errno == EINTR)) {
+                continue;
+            }
+            break;
         }
 #endif
         (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);

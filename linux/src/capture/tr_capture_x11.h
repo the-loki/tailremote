@@ -42,6 +42,15 @@ void tr_x11_composite_cursor_argb(uint8_t *dst, uint32_t dst_w, uint32_t dst_h,
                                   int32_t cur_x, int32_t cur_y,
                                   int32_t hot_x, int32_t hot_y);
 
+/* Test/diagnostic check: returns true if XImage pixel format is supported for
+ * conversion to XRGB8888/BGRX (works before img->data is allocated). */
+bool tr_x11_image_format_supported(const XImage *img);
+
+/* Convert a supported XImage (32bpp BGRX/RGBX or 24bpp packed BGR/RGB, LSBFirst)
+ * into tightly packed or strided XRGB8888/BGRX destination bytes. */
+bool tr_x11_convert_ximage_to_xrgb8888(const XImage *img, uint8_t *dst,
+                                       uint32_t dst_stride);
+
 /* Enumerate displays on an existing X11 connection (zero extra open/close). */
 int tr_capture_x11_list_displays_on_dpy(const tr_x11_libs_t *x11, Display *dpy,
                                          tr_display_t *out, int max_out);
@@ -55,6 +64,8 @@ void tr_capture_x11_wake_dpms(void);
 tr_capture_x11_t *tr_capture_x11_create(const char *display_id, int target_fps,
                                         tr_frame_cb on_frame, void *userdata);
 int tr_capture_x11_start(tr_capture_x11_t *cap);
+/* Start capture with caller-supplied X11 dispatch table (NULL loads system libs). */
+int tr_capture_x11_start_with_libs(tr_capture_x11_t *cap, const tr_x11_libs_t *libs);
 void tr_capture_x11_stop(tr_capture_x11_t *cap);
 void tr_capture_x11_set_show_cursor(tr_capture_x11_t *cap, bool show);
 void tr_capture_x11_disable_dmabuf(tr_capture_x11_t *cap);

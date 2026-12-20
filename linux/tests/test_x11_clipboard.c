@@ -7,10 +7,15 @@
 #include "tr_omarchy.h"
 #include "tr_proc.h"
 #include "util/tr_display_backend.h"
+#include "util/tr_x11_abi.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -57,60 +62,98 @@ static void write_exec_script(const char *path, const char *body) {
     CHECK(chmod(path, 0755) == 0);
 }
 
-static void test_parse_targets_priority_and_privacy(void) {
+static void test_parse_targets_and_latin1(void) {
     char target[128];
 
-    /* Password manager hint blocks unconditionally, even with matching caller hint */
+    /* Password manager hint variants: case, leading/trailing ws, ;param, embedded NUL */
     CHECK(tr_clipboard_x11_parse_targets(
               "TARGETS\ntext/plain;charset=utf-8\nx-kde-passwordManagerHint\r\n",
               "text/plain;charset=utf-8", target, sizeof(target)) == TR_CLIP_TARGET_BLOCKED);
-
-    /* Matching caller hint beats default priority */
     CHECK(tr_clipboard_x11_parse_targets(
-              "TARGETS\ntext/plain;charset=utf-8\nimage/png\n",
+              "TARGETS\n \t X-KDE-PasswordManagerHint ;value=secret \t\r\nUTF8_STRING\n",
+              "UTF8_STRING", target, sizeof(target)) == TR_CLIP_TARGET_BLOCKED);
+    const char embedded_nul[] = "UTF8_STRING\n\0x-kde-passwordManagerHint\n";
+    CHECK(tr_clipboard_x11_parse_targets_len(
+              embedded_nul, sizeof(embedded_nul) - 1u, NULL, false,
+              target, sizeof(target)) == TR_CLIP_TARGET_BLOCKED);
+
+    /* Matching caller hint beats default priority (when allowed by text_only) */
+    CHECK(tr_clipboard_x11_parse_targets(
+              "TARGETS\nUTF8_STRING\nimage/png\n",
               "image/png", target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "image/png") == 0);
+    CHECK(tr_clipboard_x11_parse_targets_len(
+              "TARGETS\nimage/png\n", strlen("TARGETS\nimage/png\n"),
+              "image/png", true, target, sizeof(target)) == TR_CLIP_TARGET_NONE);
 
     CHECK(tr_clipboard_x11_parse_targets(
               "TARGETS\r\nUTF8_STRING \r\ntext/html\r\n",
               "text/html", target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "text/html") == 0);
 
-    /* Unavailable hint falls through to priority order */
+    /* Full priority order: UTF8_STRING > text/plain;charset=utf-8 > text/plain > STRING > image/png */
     CHECK(tr_clipboard_x11_parse_targets(
-              "TARGETS\nSTRING\ntext/plain\nUTF8_STRING\ntext/plain;charset=utf-8\nimage/png\n",
+              "STRING\ntext/plain\ntext/plain;charset=utf-8\nUTF8_STRING\nimage/png\n",
               "text/html", target, sizeof(target)) == TR_CLIP_TARGET_OK);
-    CHECK(strcmp(target, "text/plain;charset=utf-8") == 0);
-
-    CHECK(tr_clipboard_x11_parse_targets(
-              "STRING\ntext/plain\nUTF8_STRING\nimage/png\n",
-              NULL, target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "UTF8_STRING") == 0);
-
+    CHECK(tr_clipboard_x11_parse_targets(
+              "STRING\ntext/plain\ntext/plain;charset=utf-8\nimage/png\n",
+              NULL, target, sizeof(target)) == TR_CLIP_TARGET_OK);
+    CHECK(strcmp(target, "text/plain;charset=utf-8") == 0);
     CHECK(tr_clipboard_x11_parse_targets(
               "STRING\ntext/plain\nimage/png\n",
               "", target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "text/plain") == 0);
-
     CHECK(tr_clipboard_x11_parse_targets(
               "STRING\nimage/png\n",
               NULL, target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "STRING") == 0);
-
     CHECK(tr_clipboard_x11_parse_targets(
               "TARGETS\nimage/png\n",
               NULL, target, sizeof(target)) == TR_CLIP_TARGET_OK);
     CHECK(strcmp(target, "image/png") == 0);
+    CHECK(tr_clipboard_x11_parse_targets_len(
+              "TARGETS\nimage/png\n", strlen("TARGETS\nimage/png\n"),
+              NULL, true, target, sizeof(target)) == TR_CLIP_TARGET_NONE);
 
-    /* No matching target or empty input */
     CHECK(tr_clipboard_x11_parse_targets(
               "TARGETS\nTIMESTAMP\nSAVE_TARGETS\n",
               NULL, target, sizeof(target)) == TR_CLIP_TARGET_NONE);
     CHECK(tr_clipboard_x11_parse_targets("", NULL, target, sizeof(target)) == TR_CLIP_TARGET_NONE);
     CHECK(tr_clipboard_x11_parse_targets(NULL, NULL, target, sizeof(target)) == TR_CLIP_TARGET_NONE);
+
+    /* ISO-8859-1 -> UTF-8 */
+    size_t ulen = 0;
+    uint8_t *u = tr_clipboard_latin1_to_utf8((const uint8_t *)"\xe9", 1, &ulen);
+    CHECK(u != NULL && ulen == 2 && u[0] == 0xc3 && u[1] == 0xa9 && u[2] == '\0');
+    free(u);
+
+    u = tr_clipboard_latin1_to_utf8((const uint8_t *)"caf\xe9", 4, &ulen);
+    CHECK(u != NULL && ulen == 5 && memcmp(u, "caf\xc3\xa9", 5) == 0 && u[5] == '\0');
+    free(u);
+
+    u = tr_clipboard_latin1_to_utf8((const uint8_t *)"", 0, &ulen);
+    CHECK(u != NULL && ulen == 0 && u[0] == '\0');
+    free(u);
 }
 
-static void test_mock_privacy_xsel_argv_timeout(void) {
+static volatile sig_atomic_t g_usr1_hits = 0;
+static void usr1_noop(int sig) {
+    (void)sig;
+    ++g_usr1_hits;
+}
+
+static void *usr1_spammer(void *arg) {
+    atomic_bool *stop = (atomic_bool *)arg;
+    struct timespec nap = { .tv_sec = 0, .tv_nsec = 2 * 1000 * 1000 };
+    while (!atomic_load(stop)) {
+        (void)kill(getpid(), SIGUSR1);
+        nanosleep(&nap, NULL);
+    }
+    return NULL;
+}
+
+static void test_write_xsel_argv_timeout_and_eintr(void) {
     char tmpdir[] = "/tmp/tr-clip-test-XXXXXX";
     CHECK(mkdtemp(tmpdir) != NULL);
 
@@ -122,153 +165,26 @@ static void test_mock_privacy_xsel_argv_timeout(void) {
     char xsel_path[64];
     char trace_path[64];
     char pwn_path[64];
+    char store_path[64];
     snprintf(xclip_path, sizeof(xclip_path), "%s/xclip", tmpdir);
     snprintf(xsel_path, sizeof(xsel_path), "%s/xsel", tmpdir);
     snprintf(trace_path, sizeof(trace_path), "%s/trace.log", tmpdir);
     snprintf(pwn_path, sizeof(pwn_path), "%s/pwned", tmpdir);
+    snprintf(store_path, sizeof(store_path), "%s/xsel.buf", tmpdir);
 
-    /* 1. Privacy hint blocks read without fetching secret payload */
-    char script[1024];
-    snprintf(script, sizeof(script),
-             "#!/bin/sh\n"
-             "echo \"$*\" >> '%s'\n"
-             "for a in \"$@\"; do\n"
-             "  if [ \"$a\" = \"TARGETS\" ]; then\n"
-             "    printf 'TARGETS\\ntext/plain;charset=utf-8\\nx-kde-passwordManagerHint\\n'\n"
-             "    exit 0\n"
-             "  fi\n"
-             "done\n"
-             "printf 'TOP_SECRET_PASSWORD'\n"
-             "exit 0\n",
-             trace_path);
-    write_exec_script(xclip_path, script);
     CHECK(setenv("PATH", tmpdir, 1) == 0);
-
     const int fd_before = count_open_fds();
-    char mime[128] = {0};
-    uint8_t *data = NULL;
-    size_t len = 0;
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
-    CHECK(data == NULL && len == 0);
-    CHECK(count_open_fds() == fd_before);
 
-    /* Ensure fake xclip was only called for TARGETS, never to fetch content */
-    FILE *tf = fopen(trace_path, "r");
-    CHECK(tf != NULL);
-    char trace[512] = {0};
-    size_t tn = fread(trace, 1, sizeof(trace) - 1, tf);
-    fclose(tf);
-    CHECK(tn > 0);
-    CHECK(strstr(trace, "TARGETS") != NULL);
-    CHECK(strstr(trace, "charset=utf-8") == NULL);
-
-    /* 1b. Oversized TARGETS (>8KB and >64KB) ending with password hint must fail closed */
-    char trace_over[64];
-    snprintf(trace_over, sizeof(trace_over), "%s/trace_over.log", tmpdir);
-    snprintf(script, sizeof(script),
-             "#!/bin/sh\n"
-             "PATH=/usr/bin:/bin\n"
-             "echo \"$*\" >> '%s'\n"
-             "for a in \"$@\"; do\n"
-             "  if [ \"$a\" = \"TARGETS\" ]; then\n"
-             "    printf 'TARGETS\\ntext/plain;charset=utf-8\\n'\n"
-             "    seq -f 'application/x-pad-%%05g' 1 500\n"
-             "    printf 'x-kde-passwordManagerHint\\n'\n"
-             "    exit 0\n"
-             "  fi\n"
-             "done\n"
-             "printf 'TOP_SECRET_PASSWORD'\n"
-             "exit 0\n",
-             trace_over);
-    write_exec_script(xclip_path, script);
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
-    CHECK(data == NULL && len == 0);
-    tf = fopen(trace_over, "r");
-    CHECK(tf != NULL);
-    memset(trace, 0, sizeof(trace));
-    tn = fread(trace, 1, sizeof(trace) - 1, tf);
-    fclose(tf);
-    CHECK(tn > 0 && strstr(trace, "TARGETS") != NULL && strstr(trace, "UTF8_STRING") == NULL);
-    unlink(trace_over);
-
-    snprintf(trace_over, sizeof(trace_over), "%s/trace_64k.log", tmpdir);
-    snprintf(script, sizeof(script),
-             "#!/bin/sh\n"
-             "PATH=/usr/bin:/bin\n"
-             "echo \"$*\" >> '%s'\n"
-             "for a in \"$@\"; do\n"
-             "  if [ \"$a\" = \"TARGETS\" ]; then\n"
-             "    printf 'TARGETS\\ntext/plain;charset=utf-8\\n'\n"
-             "    seq -f 'application/x-pad-%%05g' 1 3500\n"
-             "    printf 'x-kde-passwordManagerHint\\n'\n"
-             "    exit 0\n"
-             "  fi\n"
-             "done\n"
-             "printf 'TOP_SECRET_PASSWORD'\n"
-             "exit 0\n",
-             trace_over);
-    write_exec_script(xclip_path, script);
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
-    CHECK(data == NULL && len == 0);
-    tf = fopen(trace_over, "r");
-    CHECK(tf != NULL);
-    memset(trace, 0, sizeof(trace));
-    tn = fread(trace, 1, sizeof(trace) - 1, tf);
-    fclose(tf);
-    CHECK(tn > 0 && strstr(trace, "TARGETS") != NULL && strstr(trace, "UTF8_STRING") == NULL);
-    unlink(trace_over);
-
-    /* 1c. TARGETS timeout must fail closed without falling back to UTF8_STRING */
-    snprintf(trace_over, sizeof(trace_over), "%s/trace_to.log", tmpdir);
-    snprintf(script, sizeof(script),
-             "#!/bin/sh\n"
-             "PATH=/usr/bin:/bin\n"
-             "echo \"$*\" >> '%s'\n"
-             "for a in \"$@\"; do\n"
-             "  if [ \"$a\" = \"TARGETS\" ]; then exec sleep 5; fi\n"
-             "done\n"
-             "printf 'TOP_SECRET_PASSWORD'\n"
-             "exit 0\n",
-             trace_over);
-    write_exec_script(xclip_path, script);
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
-    CHECK(data == NULL && len == 0);
-    tf = fopen(trace_over, "r");
-    CHECK(tf != NULL);
-    memset(trace, 0, sizeof(trace));
-    tn = fread(trace, 1, sizeof(trace) - 1, tf);
-    fclose(tf);
-    CHECK(tn > 0 && strstr(trace, "TARGETS") != NULL && strstr(trace, "UTF8_STRING") == NULL);
-    unlink(trace_over);
-
-    /* 1d. Clean non-zero exit from TARGETS (minimal owner) still falls back to UTF8_STRING once */
-    write_exec_script(xclip_path,
-                      "#!/bin/sh\n"
-                      "for a in \"$@\"; do\n"
-                      "  if [ \"$a\" = \"TARGETS\" ]; then exit 1; fi\n"
-                      "done\n"
-                      "printf 'minimal-owner'\n"
-                      "exit 0\n");
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen("minimal-owner") &&
-          memcmp(data, "minimal-owner", len) == 0);
-    CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0);
-    free(data);
-    data = NULL;
-
-    /* 2. Zero shell interpretation of MIME or payload */
+    /* 1. Zero shell interpretation of MIME or payload */
+    write_exec_script(xclip_path, "#!/bin/sh\nPATH=/usr/bin:/bin\ncat >/dev/null\nexit 0\n");
     char evil_mime[128];
-    snprintf(evil_mime, sizeof(evil_mime), "text/plain; $(touch %s)", pwn_path);
+    snprintf(evil_mime, sizeof(evil_mime), "text/plain;$(touch %s)", pwn_path);
     const char *evil_payload = "$(touch /tmp/should-not-exist); `id`";
     CHECK(tr_clipboard_x11_write(evil_mime, (const uint8_t *)evil_payload,
                                  strlen(evil_payload)) == 0);
     CHECK(access(pwn_path, F_OK) != 0);
 
-    /* 3. Timeout kills hanging xclip without zombie or FD leak */
+    /* 2. Timeout kills hanging xclip without zombie or FD leak */
     write_exec_script(xclip_path, "#!/bin/sh\nPATH=/usr/bin:/bin\nexec sleep 10\n");
     int64_t t0 = now_ms();
     CHECK(tr_clipboard_x11_write("text/plain;charset=utf-8",
@@ -277,43 +193,80 @@ static void test_mock_privacy_xsel_argv_timeout(void) {
     CHECK(elapsed >= 1000 && elapsed < 3500);
     CHECK(count_open_fds() == fd_before);
 
-    /* 4. xsel fallback when xclip is absent (plain text works, binary refused) */
+    /* 3. sigtimedwait EINTR must not leak pending SIGPIPE and kill caller */
+    write_exec_script(xclip_path, "#!/bin/sh\nexit 1\n");
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = usr1_noop;
+        sigaction(SIGUSR1, &sa, NULL);
+
+        atomic_bool stop;
+        atomic_init(&stop, false);
+        pthread_t thr;
+        if (pthread_create(&thr, NULL, usr1_spammer, &stop) != 0) _exit(2);
+
+        size_t big_len = 256 * 1024;
+        uint8_t *big = (uint8_t *)malloc(big_len);
+        if (!big) _exit(3);
+        memset(big, 'A', big_len);
+        int rc = tr_clipboard_x11_write("text/plain;charset=utf-8", big, big_len);
+        free(big);
+
+        atomic_store(&stop, true);
+        pthread_join(thr, NULL);
+        _exit(rc == -1 ? 0 : 4);
+    }
+    int st = 0;
+    CHECK(waitpid(pid, &st, 0) == pid);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    /* 4. xsel-only PATH: read MUST fail closed (never invoke xsel --output); write plain text works */
     CHECK(unlink(xclip_path) == 0);
-    char store_path[64];
-    snprintf(store_path, sizeof(store_path), "%s/xsel.buf", tmpdir);
+    char script[1024];
     snprintf(script, sizeof(script),
              "#!/bin/sh\n"
              "PATH=/usr/bin:/bin\n"
+             "echo \"$*\" >> '%s'\n"
              "for a in \"$@\"; do\n"
              "  if [ \"$a\" = \"--input\" ]; then cat > '%s'; exit 0; fi\n"
-             "  if [ \"$a\" = \"--output\" ]; then cat '%s'; exit 0; fi\n"
+             "  if [ \"$a\" = \"--output\" ]; then printf 'SECRET_VIA_XSEL'; exit 0; fi\n"
              "done\n"
              "exit 1\n",
-             store_path, store_path);
+             trace_path, store_path);
     write_exec_script(xsel_path, script);
 
     const char *msg = "xsel-utf8-你好";
     CHECK(tr_clipboard_x11_write("text/plain;charset=utf-8",
                                  (const uint8_t *)msg, strlen(msg)) == 0);
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen(msg));
-    CHECK(memcmp(data, msg, len) == 0);
-    CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0);
-    free(data);
-    data = NULL;
+    FILE *sf = fopen(store_path, "r");
+    CHECK(sf != NULL);
+    char stored[64] = {0};
+    size_t sn = fread(stored, 1, sizeof(stored) - 1, sf);
+    fclose(sf);
+    CHECK(sn == strlen(msg) && memcmp(stored, msg, sn) == 0);
 
     CHECK(tr_clipboard_x11_write("image/png", (const uint8_t *)"PNG", 3) == -1);
 
-    /* tr_omarchy_copy_text_spawn falls back to xsel under TR_BACKEND_X11 */
+    char mime[128] = {0};
+    uint8_t *data = NULL;
+    size_t len = 0;
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && len == 0);
+
+    FILE *tf = fopen(trace_path, "r");
+    CHECK(tf != NULL);
+    char trace[512] = {0};
+    (void)fread(trace, 1, sizeof(trace) - 1, tf);
+    fclose(tf);
+    CHECK(strstr(trace, "--output") == NULL);
+
+    /* tr_omarchy_copy_text falls back to xsel under TR_BACKEND_X11 */
     tr_display_backend_set_override(TR_BACKEND_X11);
     CHECK(tr_omarchy_copy_text("omarchy-xsel-ok"));
-    mime[0] = '\0';
-    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(len == strlen("omarchy-xsel-ok") &&
-          memcmp(data, "omarchy-xsel-ok", len) == 0);
-    free(data);
-    data = NULL;
     tr_display_backend_set_override(TR_BACKEND_NONE);
 
     CHECK(count_open_fds() == fd_before);
@@ -326,28 +279,396 @@ static void test_mock_privacy_xsel_argv_timeout(void) {
     rmdir(tmpdir);
 }
 
-static bool can_open_x11_display(void) {
-    void *so = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
-    if (!so) return false;
-    void *(*open_dpy)(const char *) = NULL;
-    int (*close_dpy)(void *) = NULL;
-    void *s_open = dlsym(so, "XOpenDisplay");
-    void *s_close = dlsym(so, "XCloseDisplay");
-    bool ok = false;
-    if (s_open && s_close) {
-        memcpy(&open_dpy, &s_open, sizeof(open_dpy));
-        memcpy(&close_dpy, &s_close, sizeof(close_dpy));
-        void *dpy = open_dpy(NULL);
-        if (dpy) {
-            close_dpy(dpy);
-            ok = true;
+static void test_wayland_fail_closed_and_parsing(void) {
+    char tmpdir[] = "/tmp/tr-wlclip-test-XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+
+    char *orig_path = getenv("PATH");
+    char saved_path[4096];
+    snprintf(saved_path, sizeof(saved_path), "%s", orig_path ? orig_path : "");
+
+    char wl_path[64];
+    char trace_path[64];
+    snprintf(wl_path, sizeof(wl_path), "%s/wl-paste", tmpdir);
+    snprintf(trace_path, sizeof(trace_path), "%s/trace.log", tmpdir);
+    CHECK(setenv("PATH", tmpdir, 1) == 0);
+    tr_display_backend_set_override(TR_BACKEND_WAYLAND);
+
+    char mime[128] = {0};
+    uint8_t *data = NULL;
+    size_t len = 0;
+    char script[1024];
+
+    /* 1. --list-types exit 1 fails closed (no blind read) */
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "PATH=/usr/bin:/bin\n"
+             "echo \"$*\" >> '%s'\n"
+             "if [ \"$1\" = \"--list-types\" ]; then exit 1; fi\n"
+             "printf 'LEAK'\n",
+             trace_path);
+    write_exec_script(wl_path, script);
+    CHECK(tr_clipboard_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL);
+    FILE *tf = fopen(trace_path, "r");
+    CHECK(tf != NULL);
+    char trace[512] = {0};
+    size_t tn = fread(trace, 1, sizeof(trace) - 1, tf);
+    fclose(tf);
+    CHECK(tn > 0 && strstr(trace, "--no-newline") == NULL);
+    unlink(trace_path);
+
+    /* 2. --list-types >8KiB with password hint blocked cleanly (cap raised to 64KiB) */
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "PATH=/usr/bin:/bin\n"
+             "echo \"$*\" >> '%s'\n"
+             "if [ \"$1\" = \"--list-types\" ]; then\n"
+             "  printf 'text/plain;charset=utf-8\\n'\n"
+             "  seq -f 'application/x-pad-%%05g' 1 500\n"
+             "  printf 'x-kde-passwordManagerHint\\n'\n"
+             "  exit 0\n"
+             "fi\n"
+             "printf 'LEAK'\n",
+             trace_path);
+    write_exec_script(wl_path, script);
+    CHECK(tr_clipboard_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL);
+    tf = fopen(trace_path, "r");
+    CHECK(tf != NULL);
+    memset(trace, 0, sizeof(trace));
+    tn = fread(trace, 1, sizeof(trace) - 1, tf);
+    fclose(tf);
+    CHECK(tn > 0 && strstr(trace, "--no-newline") == NULL);
+    unlink(trace_path);
+
+    /* 3. Leading ws + uppercase + ;param hint blocked */
+    write_exec_script(wl_path,
+                      "#!/bin/sh\n"
+                      "if [ \"$1\" = \"--list-types\" ]; then\n"
+                      "  printf 'text/plain\\n \\t X-KDE-PasswordManagerHint;v=1 \\t\\n'\n"
+                      "  exit 0\n"
+                      "fi\n"
+                      "printf 'LEAK'\n");
+    CHECK(tr_clipboard_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL);
+
+    /* 4. Embedded NUL in --list-types fails closed */
+    write_exec_script(wl_path,
+                      "#!/bin/sh\n"
+                      "if [ \"$1\" = \"--list-types\" ]; then\n"
+                      "  printf 'text/plain\\n\\0x-kde-passwordManagerHint\\n'\n"
+                      "  exit 0\n"
+                      "fi\n"
+                      "printf 'LEAK'\n");
+    CHECK(tr_clipboard_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL);
+
+    /* 5. tr_clipboard_read_text skips image/png-only clipboard */
+    snprintf(script, sizeof(script),
+             "#!/bin/sh\n"
+             "PATH=/usr/bin:/bin\n"
+             "echo \"$*\" >> '%s'\n"
+             "if [ \"$1\" = \"--list-types\" ]; then printf 'image/png\\n'; exit 0; fi\n"
+             "printf 'PNG_BYTES'\n",
+             trace_path);
+    write_exec_script(wl_path, script);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_read_text(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL);
+    tf = fopen(trace_path, "r");
+    CHECK(tf != NULL);
+    memset(trace, 0, sizeof(trace));
+    tn = fread(trace, 1, sizeof(trace) - 1, tf);
+    fclose(tf);
+    CHECK(tn > 0 && strstr(trace, "image/png") == NULL);
+    unlink(trace_path);
+
+    /* 6. Normal UTF-8 read succeeds */
+    write_exec_script(wl_path,
+                      "#!/bin/sh\n"
+                      "if [ \"$1\" = \"--list-types\" ]; then printf 'text/plain;charset=utf-8\\n'; exit 0; fi\n"
+                      "printf 'wl-ok'\n");
+    mime[0] = '\0';
+    CHECK(tr_clipboard_read_text(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == 5 && memcmp(data, "wl-ok", 5) == 0);
+    free(data);
+
+    tr_display_backend_set_override(TR_BACKEND_NONE);
+    CHECK(setenv("PATH", saved_path, 1) == 0);
+    unlink(wl_path);
+    rmdir(tmpdir);
+}
+
+/* ---------- In-process X11 selection owner fixture for native libX11 tests ---------- */
+
+enum {
+    TEST_SELECTION_REQUEST = 30,
+    TEST_SELECTION_NOTIFY  = 31,
+    TEST_PROPERTY_NOTIFY   = 28,
+    TEST_XA_ATOM           = 4,
+    TEST_XA_STRING         = 31,
+};
+
+typedef struct {
+    int type;
+    unsigned long serial;
+    Bool send_event;
+    Display *display;
+    Window owner;
+    Window requestor;
+    Atom selection;
+    Atom target;
+    Atom property;
+    Time time;
+} test_sel_req_t;
+
+enum {
+    OWNER_MODE_NORMAL = 0,
+    OWNER_MODE_HINT_VARIANT,
+    OWNER_MODE_REJECT_TARGETS,
+    OWNER_MODE_TIMEOUT_TARGETS,
+    OWNER_MODE_SWITCH_OWNER_TOCTOU,
+    OWNER_MODE_POST_READ_HINT_SWAP,
+    OWNER_MODE_LATIN1_STRING,
+    OWNER_MODE_PNG_ONLY,
+    OWNER_MODE_INCR_UTF8,
+    OWNER_MODE_INCR_STALE_NOTIFY,
+    OWNER_MODE_MANY_ATOMS,
+};
+
+struct sel_fixture {
+    tr_x11_libs_t libs;
+    int (*set_owner)(Display *, Atom, Window, Time);
+    Display *dpy;
+    Window win;
+    Window win2;
+    Atom clipboard;
+    Atom targets;
+    Atom utf8;
+    Atom string_atom;
+    Atom png_atom;
+    Atom hint_atom;
+    Atom incr_atom;
+    int mode;
+    const uint8_t *payload;
+    size_t payload_len;
+    atomic_bool ready;
+    atomic_bool stop;
+    atomic_int payload_served;
+    atomic_int targets_served;
+    pthread_t thr;
+};
+
+static void send_sel_notify(struct sel_fixture *fx, const test_sel_req_t *req, Atom prop) {
+    XEvent resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.xselection.type = TEST_SELECTION_NOTIFY;
+    resp.xselection.display = req->display;
+    resp.xselection.requestor = req->requestor;
+    resp.xselection.selection = req->selection;
+    resp.xselection.target = req->target;
+    resp.xselection.property = prop;
+    resp.xselection.time = req->time;
+    (void)fx->libs.XSendEvent(fx->dpy, req->requestor, 0, 0L, &resp);
+    (void)fx->libs.XFlush(fx->dpy);
+}
+
+static void handle_incr_send(struct sel_fixture *fx, const test_sel_req_t *req) {
+    (void)fx->libs.XSelectInput(fx->dpy, req->requestor, TR_X11_PROPERTY_CHANGE_MASK);
+    unsigned long sz = (unsigned long)fx->payload_len;
+    (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                   fx->incr_atom, 32, TR_X11_PROP_MODE_REPLACE,
+                                   (const unsigned char *)&sz, 1);
+    send_sel_notify(fx, req, req->property);
+
+    size_t off = 0;
+    bool sent_eof = false;
+    bool sent_stale = false;
+    int64_t deadline = now_ms() + 3000;
+    while (!atomic_load(&fx->stop) && !sent_eof && now_ms() < deadline) {
+        if (fx->libs.XPending(fx->dpy) == 0) {
+            struct pollfd pfd = { .fd = fx->libs.XConnectionNumber(fx->dpy), .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 20) <= 0) continue;
+        }
+        XEvent ev;
+        fx->libs.XNextEvent(fx->dpy, &ev);
+        if (ev.type == TEST_PROPERTY_NOTIFY &&
+            ev.xproperty.window == req->requestor &&
+            ev.xproperty.atom == req->property &&
+            ev.xproperty.state == 1 /* PropertyDelete */) {
+            if (fx->mode == OWNER_MODE_INCR_STALE_NOTIFY && !sent_stale) {
+                sent_stale = true;
+                XEvent stale;
+                memset(&stale, 0, sizeof(stale));
+                stale.xproperty.type = TEST_PROPERTY_NOTIFY;
+                stale.xproperty.display = req->display;
+                stale.xproperty.window = req->requestor;
+                stale.xproperty.atom = req->property;
+                stale.xproperty.state = TR_X11_PROPERTY_NEW_VALUE;
+                (void)fx->libs.XSendEvent(fx->dpy, req->requestor, 0,
+                                          TR_X11_PROPERTY_CHANGE_MASK, &stale);
+                (void)fx->libs.XFlush(fx->dpy);
+                struct timespec nap = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+                nanosleep(&nap, NULL);
+            }
+            size_t chunk = fx->payload_len - off;
+            if (chunk > 5) chunk = 5;
+            (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                           fx->utf8, 8, TR_X11_PROP_MODE_REPLACE,
+                                           chunk > 0 ? fx->payload + off : (const unsigned char *)"",
+                                           (int)chunk);
+            (void)fx->libs.XFlush(fx->dpy);
+            off += chunk;
+            if (chunk == 0) sent_eof = true;
         }
     }
-    dlclose(so);
+    atomic_fetch_add(&fx->payload_served, 1);
+}
+
+static void *sel_fixture_thread(void *arg) {
+    struct sel_fixture *fx = (struct sel_fixture *)arg;
+    fx->set_owner(fx->dpy, fx->clipboard, fx->win, TR_X11_CURRENT_TIME);
+    fx->libs.XSync(fx->dpy, 0);
+    atomic_store(&fx->ready, true);
+
+    while (!atomic_load(&fx->stop)) {
+        if (fx->libs.XPending(fx->dpy) == 0) {
+            struct pollfd pfd = { .fd = fx->libs.XConnectionNumber(fx->dpy), .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 10) <= 0) continue;
+        }
+        XEvent ev;
+        fx->libs.XNextEvent(fx->dpy, &ev);
+        if (ev.type != TEST_SELECTION_REQUEST) continue;
+        const test_sel_req_t *req = (const test_sel_req_t *)&ev;
+        if (req->property == TR_X11_NONE) {
+            send_sel_notify(fx, req, TR_X11_NONE);
+            continue;
+        }
+
+        if (req->target == fx->targets) {
+            int tc = atomic_fetch_add(&fx->targets_served, 1);
+            if (fx->mode == OWNER_MODE_TIMEOUT_TARGETS) {
+                continue;
+            }
+            if (fx->mode == OWNER_MODE_REJECT_TARGETS) {
+                send_sel_notify(fx, req, TR_X11_NONE);
+                continue;
+            }
+            if (fx->mode == OWNER_MODE_MANY_ATOMS) {
+                unsigned long many[2048];
+                many[0] = (unsigned long)fx->targets;
+                for (int i = 1; i < 2047; ++i) {
+                    many[i] = (unsigned long)fx->png_atom;
+                }
+                many[2047] = (unsigned long)fx->utf8;
+                (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                               (Atom)TEST_XA_ATOM, 32, TR_X11_PROP_MODE_REPLACE,
+                                               (const unsigned char *)many, 2048);
+                send_sel_notify(fx, req, req->property);
+                continue;
+            }
+            unsigned long list[4];
+            int n = 0;
+            list[n++] = (unsigned long)fx->targets;
+            if (fx->mode == OWNER_MODE_HINT_VARIANT) {
+                list[n++] = (unsigned long)fx->utf8;
+                list[n++] = (unsigned long)fx->hint_atom;
+            } else if (fx->mode == OWNER_MODE_POST_READ_HINT_SWAP && tc >= 1) {
+                list[n++] = (unsigned long)fx->utf8;
+                list[n++] = (unsigned long)fx->hint_atom;
+            } else if (fx->mode == OWNER_MODE_LATIN1_STRING) {
+                list[n++] = (unsigned long)fx->string_atom;
+            } else if (fx->mode == OWNER_MODE_PNG_ONLY) {
+                list[n++] = (unsigned long)fx->png_atom;
+            } else {
+                list[n++] = (unsigned long)fx->utf8;
+            }
+            (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                           (Atom)TEST_XA_ATOM, 32, TR_X11_PROP_MODE_REPLACE,
+                                           (const unsigned char *)list, n);
+            if (fx->mode == OWNER_MODE_SWITCH_OWNER_TOCTOU) {
+                fx->set_owner(fx->dpy, fx->clipboard, fx->win2, TR_X11_CURRENT_TIME);
+                (void)fx->libs.XFlush(fx->dpy);
+            }
+            send_sel_notify(fx, req, req->property);
+        } else if (req->target == fx->utf8 || req->target == fx->string_atom ||
+                   req->target == fx->png_atom) {
+            if (fx->mode == OWNER_MODE_INCR_UTF8 || fx->mode == OWNER_MODE_INCR_STALE_NOTIFY) {
+                handle_incr_send(fx, req);
+                continue;
+            }
+            Atom out_type = req->target;
+            (void)fx->libs.XChangeProperty(fx->dpy, req->requestor, req->property,
+                                           out_type, 8, TR_X11_PROP_MODE_REPLACE,
+                                           fx->payload, (int)fx->payload_len);
+            atomic_fetch_add(&fx->payload_served, 1);
+            send_sel_notify(fx, req, req->property);
+        } else {
+            send_sel_notify(fx, req, TR_X11_NONE);
+        }
+    }
+    return NULL;
+}
+
+static void fixture_start(struct sel_fixture *fx, int mode,
+                          const uint8_t *payload, size_t payload_len) {
+    memset(fx, 0, sizeof(*fx));
+    CHECK(tr_x11_load(&fx->libs));
+    tr_x11_install_error_handler(&fx->libs);
+    void *sym = dlsym(fx->libs.x11_so, "XSetSelectionOwner");
+    CHECK(sym != NULL);
+    memcpy(&fx->set_owner, &sym, sizeof(fx->set_owner));
+
+    fx->dpy = fx->libs.XOpenDisplay(NULL);
+    CHECK(fx->dpy != NULL);
+    const Window root = fx->libs.XRootWindow(fx->dpy, fx->libs.XDefaultScreen(fx->dpy));
+    fx->win = fx->libs.XCreateSimpleWindow(fx->dpy, root, -10, -10, 1, 1, 0, 0, 0);
+    fx->win2 = fx->libs.XCreateSimpleWindow(fx->dpy, root, -10, -10, 1, 1, 0, 0, 0);
+    CHECK(fx->win != 0 && fx->win2 != 0);
+
+    fx->clipboard = fx->libs.XInternAtom(fx->dpy, "CLIPBOARD", 0);
+    fx->targets = fx->libs.XInternAtom(fx->dpy, "TARGETS", 0);
+    fx->utf8 = fx->libs.XInternAtom(fx->dpy, "UTF8_STRING", 0);
+    fx->string_atom = (Atom)TEST_XA_STRING;
+    fx->png_atom = fx->libs.XInternAtom(fx->dpy, "image/png", 0);
+    fx->hint_atom = fx->libs.XInternAtom(fx->dpy, " \t X-KDE-PasswordManagerHint;v=1 ", 0);
+    fx->incr_atom = fx->libs.XInternAtom(fx->dpy, "INCR", 0);
+    fx->mode = mode;
+    fx->payload = payload;
+    fx->payload_len = payload_len;
+    atomic_init(&fx->ready, false);
+    atomic_init(&fx->stop, false);
+    atomic_init(&fx->payload_served, 0);
+    atomic_init(&fx->targets_served, 0);
+
+    CHECK(pthread_create(&fx->thr, NULL, sel_fixture_thread, fx) == 0);
+    while (!atomic_load(&fx->ready)) {
+        struct timespec nap = { .tv_sec = 0, .tv_nsec = 1000000L };
+        nanosleep(&nap, NULL);
+    }
+}
+
+static void fixture_stop(struct sel_fixture *fx) {
+    atomic_store(&fx->stop, true);
+    pthread_join(fx->thr, NULL);
+    fx->libs.XDestroyWindow(fx->dpy, fx->win);
+    fx->libs.XDestroyWindow(fx->dpy, fx->win2);
+    fx->libs.XCloseDisplay(fx->dpy);
+    tr_x11_unload(&fx->libs);
+}
+
+static bool can_open_x11_display(void) {
+    tr_x11_libs_t libs;
+    if (!tr_x11_load(&libs)) return false;
+    Display *dpy = libs.XOpenDisplay(NULL);
+    bool ok = (dpy != NULL);
+    if (dpy) libs.XCloseDisplay(dpy);
+    tr_x11_unload(&libs);
     return ok;
 }
 
-static void test_xvfb_xclip_roundtrip(void) {
+static void test_xvfb_native_and_xclip(void) {
     const char *env_dpy = getenv("DISPLAY");
     const char *req_env = getenv("TR_REQUIRE_X11_TESTS");
     const bool require = (req_env && req_env[0] && strcmp(req_env, "0") != 0);
@@ -367,58 +688,139 @@ static void test_xvfb_xclip_roundtrip(void) {
     }
 
     const int fd_before = count_open_fds();
-    tr_display_backend_set_override(TR_BACKEND_X11);
+    char mime[128];
+    uint8_t *data = NULL;
+    size_t len = 0;
+    struct sel_fixture fx;
 
-    /* 1. UTF-8 plain text roundtrip via tr_clipboard_write/read dispatch */
+    /* 1. Hint variant (ws + uppercase + ;param) blocks without serving payload */
+    fixture_start(&fx, OWNER_MODE_HINT_VARIANT, (const uint8_t *)"TOP_SECRET", 10);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 0);
+    fixture_stop(&fx);
+
+    /* 2. TARGETS rejected -> fail closed, payload not served */
+    fixture_start(&fx, OWNER_MODE_REJECT_TARGETS, (const uint8_t *)"TOP_SECRET", 10);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 0);
+    fixture_stop(&fx);
+
+    /* 3. TARGETS timeout -> fail closed within bounded time */
+    fixture_start(&fx, OWNER_MODE_TIMEOUT_TARGETS, (const uint8_t *)"TOP_SECRET", 10);
+    int64_t t0 = now_ms();
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(now_ms() - t0 < 3500);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 0);
+    fixture_stop(&fx);
+
+    /* 4. Owner switch TOCTOU -> fail closed */
+    fixture_start(&fx, OWNER_MODE_SWITCH_OWNER_TOCTOU, (const uint8_t *)"TOP_SECRET", 10);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 0);
+    fixture_stop(&fx);
+
+    /* 5. Post-read TARGETS swap to password hint -> discards payload and returns -1 */
+    fixture_start(&fx, OWNER_MODE_POST_READ_HINT_SWAP, (const uint8_t *)"TOP_SECRET", 10);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 1);
+    fixture_stop(&fx);
+
+    /* 6. Latin-1 STRING \xe9 -> UTF-8 \xc3\xa9 */
+    fixture_start(&fx, OWNER_MODE_LATIN1_STRING, (const uint8_t *)"\xe9", 1);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == 2 && data[0] == 0xc3 && data[1] == 0xa9 && data[2] == '\0');
+    CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0);
+    free(data);
+    data = NULL;
+    fixture_stop(&fx);
+
+    /* 7. image/png-only: read_text skips without fetching; read returns binary with NUL */
+    const uint8_t png_bytes[] = { 0x89, 'P', 'N', 'G', 0x00, 0x01, 0x02 };
+    fixture_start(&fx, OWNER_MODE_PNG_ONLY, png_bytes, sizeof(png_bytes));
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read_text(mime, sizeof(mime), &data, &len) == -1);
+    CHECK(data == NULL && atomic_load(&fx.payload_served) == 0);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == sizeof(png_bytes) && memcmp(data, png_bytes, len) == 0);
+    CHECK(strcmp(mime, "image/png") == 0);
+    free(data);
+    data = NULL;
+    fixture_stop(&fx);
+
+    /* 8. Bounded INCR multi-chunk UTF-8 transfer */
+    const char *incr_msg = "Hello-INCR-世界-chunked";
+    fixture_start(&fx, OWNER_MODE_INCR_UTF8, (const uint8_t *)incr_msg, strlen(incr_msg));
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == strlen(incr_msg) && memcmp(data, incr_msg, len) == 0);
+    CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0);
+    free(data);
+    data = NULL;
+    fixture_stop(&fx);
+
+    /* 8b. Stale PropertyNotify(NEW_VALUE) on deleted prop must NOT terminate INCR early (#69-2) */
+    fixture_start(&fx, OWNER_MODE_INCR_STALE_NOTIFY, (const uint8_t *)"hello", 5);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == 5 && memcmp(data, "hello", 5) == 0);
+    free(data);
+    data = NULL;
+    fixture_stop(&fx);
+
+    /* 8c. Large TARGETS list (2048 atoms) completes cleanly with deadline guard (#68-3) */
+    fixture_start(&fx, OWNER_MODE_MANY_ATOMS, (const uint8_t *)"many-ok", 7);
+    mime[0] = '\0';
+    CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
+    CHECK(data != NULL && len == 7 && memcmp(data, "many-ok", 7) == 0);
+    free(data);
+    data = NULL;
+    fixture_stop(&fx);
+
+    /* 9. Real xclip write -> native libX11 read roundtrips */
+    tr_display_backend_set_override(TR_BACKEND_X11);
     const char *text = "Hello 世界 🚀\nLine 2";
     CHECK(tr_clipboard_write("text/plain;charset=utf-8",
                              (const uint8_t *)text, strlen(text)) == 0);
-    char mime[128] = {0};
-    uint8_t *data = NULL;
-    size_t len = 0;
+    mime[0] = '\0';
     CHECK(tr_clipboard_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen(text));
-    CHECK(memcmp(data, text, len) == 0);
-    CHECK(data[len] == '\0');
+    CHECK(data != NULL && len == strlen(text) && memcmp(data, text, len) == 0);
     CHECK(strcmp(mime, "text/plain;charset=utf-8") == 0);
     free(data);
     data = NULL;
 
-    /* 2. text/html roundtrip */
     const char *html = "<p><strong>TailRemote</strong> X11</p>";
-    CHECK(tr_clipboard_x11_write("text/html",
-                                 (const uint8_t *)html, strlen(html)) == 0);
+    CHECK(tr_clipboard_x11_write("text/html", (const uint8_t *)html, strlen(html)) == 0);
     snprintf(mime, sizeof(mime), "text/html");
     CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen(html));
-    CHECK(memcmp(data, html, len) == 0);
+    CHECK(data != NULL && len == strlen(html) && memcmp(data, html, len) == 0);
     CHECK(strcmp(mime, "text/html") == 0);
     free(data);
     data = NULL;
 
-    /* 3. text/uri-list roundtrip */
     const char *uris = "file:///tmp/demo%20file.txt\r\n";
-    CHECK(tr_clipboard_x11_write("text/uri-list",
-                                 (const uint8_t *)uris, strlen(uris)) == 0);
+    CHECK(tr_clipboard_x11_write("text/uri-list", (const uint8_t *)uris, strlen(uris)) == 0);
     snprintf(mime, sizeof(mime), "text/uri-list");
     CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen(uris));
-    CHECK(memcmp(data, uris, len) == 0);
+    CHECK(data != NULL && len == strlen(uris) && memcmp(data, uris, len) == 0);
     CHECK(strcmp(mime, "text/uri-list") == 0);
     free(data);
     data = NULL;
 
-    /* 4. tr_omarchy_copy_text under TR_BACKEND_X11 uses xclip */
     const char *url = "https://host.ts.net/?k=世界";
     CHECK(tr_omarchy_copy_text(url));
     mime[0] = '\0';
     CHECK(tr_clipboard_x11_read(mime, sizeof(mime), &data, &len) == 0);
-    CHECK(data != NULL && len == strlen(url));
-    CHECK(memcmp(data, url, len) == 0);
+    CHECK(data != NULL && len == strlen(url) && memcmp(data, url, len) == 0);
     free(data);
     data = NULL;
 
-    /* 5. Single-target password manager hint is blocked */
     CHECK(tr_clipboard_x11_write("x-kde-passwordManagerHint",
                                  (const uint8_t *)"secret", 6) == 0);
     mime[0] = '\0';
@@ -430,9 +832,10 @@ static void test_xvfb_xclip_roundtrip(void) {
 }
 
 int main(void) {
-    test_parse_targets_priority_and_privacy();
-    test_mock_privacy_xsel_argv_timeout();
-    test_xvfb_xclip_roundtrip();
+    test_parse_targets_and_latin1();
+    test_write_xsel_argv_timeout_and_eintr();
+    test_wayland_fail_closed_and_parsing();
+    test_xvfb_native_and_xclip();
     printf("test_x11_clipboard: %d checks passed\n", g_checks);
     return 0;
 }

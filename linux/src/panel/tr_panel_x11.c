@@ -123,7 +123,64 @@ typedef struct {
     Cursor cur_hand;
     uint8_t *pixels;
     size_t pixels_cap;
+    uint8_t *ximg_buf;
+    size_t ximg_buf_cap;
 } x11_panel_ctx_t;
+
+static int mask_shift_8bit(unsigned long mask, int bits_per_pixel) {
+    for (int shift = 0; shift + 8 <= bits_per_pixel; shift += 8) {
+        if (mask == (0xFFUL << shift)) {
+            return shift;
+        }
+    }
+    return -1;
+}
+
+bool tr_panel_x11_convert_argb(const uint8_t *src_argb_le, int width, int height,
+                               int src_stride, uint8_t *dst, int dst_stride,
+                               int bits_per_pixel, int byte_order,
+                               unsigned long red_mask, unsigned long green_mask,
+                               unsigned long blue_mask) {
+    if (!src_argb_le || !dst || width <= 0 || height <= 0) {
+        return false;
+    }
+    if ((bits_per_pixel != 24 && bits_per_pixel != 32) ||
+        (byte_order != TR_X11_LSB_FIRST && byte_order != TR_X11_MSB_FIRST)) {
+        return false;
+    }
+    int rs = mask_shift_8bit(red_mask, bits_per_pixel);
+    int gs = mask_shift_8bit(green_mask, bits_per_pixel);
+    int bs = mask_shift_8bit(blue_mask, bits_per_pixel);
+    if (rs < 0 || gs < 0 || bs < 0 || rs == gs || rs == bs || gs == bs) {
+        return false;
+    }
+    int bpp = bits_per_pixel / 8;
+    if ((int64_t)src_stride < (int64_t)width * 4 ||
+        (int64_t)dst_stride < (int64_t)width * (int64_t)bpp) {
+        return false;
+    }
+
+    for (int y = 0; y < height; ++y) {
+        const uint8_t *sr = src_argb_le + (size_t)y * (size_t)src_stride;
+        uint8_t *dr = dst + (size_t)y * (size_t)dst_stride;
+        for (int x = 0; x < width; ++x) {
+            uint32_t b = sr[x * 4 + 0];
+            uint32_t g = sr[x * 4 + 1];
+            uint32_t r = sr[x * 4 + 2];
+            uint32_t pix = (r << rs) | (g << gs) | (b << bs);
+            if (byte_order == TR_X11_LSB_FIRST) {
+                for (int k = 0; k < bpp; ++k) {
+                    dr[x * bpp + k] = (uint8_t)((pix >> (k * 8)) & 0xFFU);
+                }
+            } else {
+                for (int k = 0; k < bpp; ++k) {
+                    dr[x * bpp + k] = (uint8_t)((pix >> ((bpp - 1 - k) * 8)) & 0xFFU);
+                }
+            }
+        }
+    }
+    return true;
+}
 
 static void update_x11_cursor(x11_panel_ctx_t *xc, tr_wl_panel_t *p, bool want_hand) {
     if (p->cursor_is_pointer == want_hand) return;
@@ -171,6 +228,46 @@ static bool draw_and_present_x11(x11_panel_ctx_t *xc, tr_wl_panel_t *p) {
         xc->x11.XDestroyImage(img);
         return false;
     }
+
+    bool fast_bgrx_le = (img->bits_per_pixel == 32 &&
+                         img->byte_order == TR_X11_LSB_FIRST &&
+                         img->bytes_per_line == (int)stride &&
+                         img->red_mask == 0x00FF0000UL &&
+                         img->green_mask == 0x0000FF00UL &&
+                         img->blue_mask == 0x000000FFUL);
+    if (!fast_bgrx_le) {
+        if (img->bytes_per_line <= 0 || img->height <= 0) {
+            img->data = NULL;
+            xc->x11.XDestroyImage(img);
+            return false;
+        }
+        size_t conv_need = (size_t)img->bytes_per_line * (size_t)p->height;
+        if (conv_need > xc->ximg_buf_cap) {
+            uint8_t *next = (uint8_t *)malloc(conv_need);
+            if (!next) {
+                img->data = NULL;
+                xc->x11.XDestroyImage(img);
+                return false;
+            }
+            free(xc->ximg_buf);
+            xc->ximg_buf = next;
+            xc->ximg_buf_cap = conv_need;
+        }
+        if (!tr_panel_x11_convert_argb(xc->pixels, p->width, p->height, (int)stride,
+                                       xc->ximg_buf, img->bytes_per_line,
+                                       img->bits_per_pixel, img->byte_order,
+                                       img->red_mask, img->green_mask, img->blue_mask)) {
+            fprintf(stderr, "TailRemote Hub UI: unsupported X11 image format (bpp=%d order=%d masks=0x%lx/0x%lx/0x%lx).\n",
+                    img->bits_per_pixel, img->byte_order,
+                    img->red_mask, img->green_mask, img->blue_mask);
+            img->data = NULL;
+            xc->x11.XDestroyImage(img);
+            p->running = false;
+            return false;
+        }
+        img->data = (char *)xc->ximg_buf;
+    }
+
     xc->x11.XPutImage(xc->dpy, xc->win, xc->gc, img, 0, 0, 0, 0,
                       (unsigned)p->width, (unsigned)p->height);
     img->data = NULL;
@@ -180,14 +277,14 @@ static bool draw_and_present_x11(x11_panel_ctx_t *xc, tr_wl_panel_t *p) {
     return true;
 }
 
-static int keysym_to_digit(KeySym sym) {
-    if (sym >= '0' && sym <= '9') return (int)(sym - '0');
-    if (sym >= TR_XK_KP_0 && sym <= TR_XK_KP_9) return (int)(sym - TR_XK_KP_0);
-    return -1;
-}
-
 static void handle_x11_key(x11_panel_ctx_t *xc, tr_wl_panel_t *p, XKeyEvent *kev) {
-    KeySym sym = xc->x11.XLookupKeysym(kev, 0);
+    char buf[16];
+    KeySym sym = TR_X11_NONE;
+    int n = xc->x11.XLookupString(kev, buf, (int)sizeof(buf) - 1, &sym, NULL);
+    if (n < 0) n = 0;
+    buf[n] = '\0';
+    bool ctrl_or_super = (kev->state & (TR_X11_CONTROL_MASK | TR_X11_MOD4_MASK)) != 0;
+
     if (p->state.port_editing) {
         if (sym == TR_XK_ESCAPE) {
             p->state.port_editing = false;
@@ -208,20 +305,20 @@ static void handle_x11_key(x11_panel_ctx_t *xc, tr_wl_panel_t *p, XKeyEvent *kev
             }
             return;
         }
-        int digit = keysym_to_digit(sym);
-        if (digit >= 0) {
+        /* Uses XLookupString so NumLock KP_1 maps to '1' and Shift+1 maps to '!' (ignored). */
+        if (!ctrl_or_super && n == 1 && buf[0] >= '0' && buf[0] <= '9') {
             size_t len = strlen(p->state.port_buf);
             if (len < 5) {
-                p->state.port_buf[len] = (char)('0' + digit);
+                p->state.port_buf[len] = buf[0];
                 p->state.port_buf[len + 1] = '\0';
                 p->state.port_err = false;
                 p->dirty = true;
             }
-            return;
         }
+        /* Block all non-editing shortcuts (Ctrl+C/Q/R, F5, etc.) while editing port. */
+        return;
     }
 
-    bool ctrl_or_super = (kev->state & (TR_X11_CONTROL_MASK | TR_X11_MOD4_MASK)) != 0;
     if (sym == TR_XK_ESCAPE) {
         p->running = false;
     } else if ((sym == 'c' || sym == 'C') && ctrl_or_super) {
@@ -233,10 +330,43 @@ static void handle_x11_key(x11_panel_ctx_t *xc, tr_wl_panel_t *p, XKeyEvent *kev
     } else if ((sym == 'q' || sym == 'Q') && ctrl_or_super) {
         p->running = false;
     } else if (sym == TR_XK_F5 || ((sym == 'r' || sym == 'R') && ctrl_or_super)) {
-        tr_panel_start_refresh_async(p);
-        tr_panel_start_peer_probe_async(p);
+        if (p->cfg.fuzz_steps > 0) {
+            tr_panel_refresh_live_state(&p->state, p->cfg.host_port, true);
+            tr_panel_relayout(p);
+        } else {
+            tr_panel_start_refresh_async(p);
+            tr_panel_start_peer_probe_async(p);
+        }
         p->last_refresh_ms = tr_panel_monotonic_ms();
         tr_panel_show_toast(p, "Devices refreshed", 1400);
+    }
+}
+
+static uint64_t x11_fuzz_next(uint64_t *s) {
+    uint64_t x = *s ? *s : 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    return (*s = x) * 0x2545F4914F6CDD1DULL;
+}
+
+static void x11_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
+    uint64_t r = x11_fuzz_next(rng);
+    switch (r % 4U) {
+    case 0:
+        p->state.share_tab = (r & 16U) ? TR_TAB_DIRECT : TR_TAB_TAILSCALE;
+        tr_panel_relayout(p);
+        break;
+    case 1:
+        p->width = TR_PANEL_MIN_W + (int)(x11_fuzz_next(rng) % (uint64_t)(TR_PANEL_MAX_W - TR_PANEL_MIN_W + 1));
+        p->height = TR_PANEL_MIN_H + (int)(x11_fuzz_next(rng) % (uint64_t)(TR_PANEL_MAX_H - TR_PANEL_MIN_H + 1));
+        tr_panel_relayout(p);
+        break;
+    case 2:
+        p->state.direct_enabled = !p->state.direct_enabled;
+        tr_panel_relayout(p);
+        break;
+    default:
+        p->dirty = true;
+        break;
     }
 }
 
@@ -428,6 +558,30 @@ int tr_panel_x11_run(const tr_panel_config_t *cfg) {
         fprintf(stderr, "TailRemote Hub UI requires a 24-bit or 32-bit TrueColor X11 visual.\n");
         goto cleanup;
     }
+    XImage *probe_img = xc.x11.XCreateImage(xc.dpy, xc.vis, (unsigned)xc.depth, TR_X11_ZPIXMAP, 0,
+                                            NULL, 1, 1, 32, 0);
+    if (!probe_img || xc.x11.XInitImage(probe_img) == 0) {
+        if (probe_img) { probe_img->data = NULL; xc.x11.XDestroyImage(probe_img); }
+        fprintf(stderr, "TailRemote Hub UI failed to probe X11 image format.\n");
+        goto cleanup;
+    }
+    int img_bpp = probe_img->bits_per_pixel;
+    int img_order = probe_img->byte_order;
+    unsigned long rm = probe_img->red_mask;
+    unsigned long gm = probe_img->green_mask;
+    unsigned long bm = probe_img->blue_mask;
+    probe_img->data = NULL;
+    xc.x11.XDestroyImage(probe_img);
+    int rs = mask_shift_8bit(rm, img_bpp);
+    int gs = mask_shift_8bit(gm, img_bpp);
+    int bs = mask_shift_8bit(bm, img_bpp);
+    if ((img_bpp != 24 && img_bpp != 32) ||
+        (img_order != TR_X11_LSB_FIRST && img_order != TR_X11_MSB_FIRST) ||
+        rs < 0 || gs < 0 || bs < 0 || rs == gs || rs == bs || gs == bs) {
+        fprintf(stderr, "TailRemote Hub UI does not support X11 image format (bpp=%d order=%d masks=0x%lx/0x%lx/0x%lx).\n",
+                img_bpp, img_order, rm, gm, bm);
+        goto cleanup;
+    }
 
     if (p.cfg.theme_path && p.cfg.theme_path[0]) {
         (void)tr_omarchy_read_theme_file(p.cfg.theme_path, NULL, &p.theme);
@@ -454,7 +608,11 @@ int tr_panel_x11_run(const tr_panel_config_t *cfg) {
         p.next_probe_ms = tr_panel_monotonic_ms();
     }
 
-    tr_panel_init_state_defaults(&p.state);
+    if (p.cfg.fuzz_steps > 0) {
+        tr_panel_refresh_live_state(&p.state, p.cfg.host_port, true);
+    } else {
+        tr_panel_init_state_defaults(&p.state);
+    }
     tr_panel_compute_layout(p.width, p.height, &p.state, &p.layout);
     p.last_refresh_ms = tr_panel_monotonic_ms();
     if (p.cfg.fuzz_steps == 0) {
@@ -536,11 +694,27 @@ int tr_panel_x11_run(const tr_panel_config_t *cfg) {
     sig_installed = true;
 
     int x_fd = xc.x11.XConnectionNumber(xc.dpy);
+    uint64_t fuzz_rng = p.cfg.fuzz_seed ? p.cfg.fuzz_seed : 0x5441494C52454D31ULL;
+    int fuzz_done = 0;
+    int fuzz_frames = 0;
     const char *trace_env = getenv("TAILREMOTE_PANEL_TRACE_MAPPED");
     bool trace_mapped = (trace_env && trace_env[0] != '\0');
     exit_code = 0;
 
     while (p.running && !g_x11_panel_stop) {
+        if (p.cfg.fuzz_steps > 0 && p.configured && !p.dirty) {
+            if (fuzz_done >= p.cfg.fuzz_steps) {
+                xc.x11.XSync(xc.dpy, 0);
+                printf("[panel-fuzz] PASS seed=%llu steps=%d frames=%d\n",
+                       (unsigned long long)p.cfg.fuzz_seed, fuzz_done, fuzz_frames);
+                fflush(stdout);
+                p.running = false;
+                break;
+            }
+            x11_fuzz_step(&p, &fuzz_rng);
+            fuzz_done++;
+        }
+
         while (p.running && xc.x11.XPending(xc.dpy) > 0) {
             XEvent ev;
             xc.x11.XNextEvent(xc.dpy, &ev);
@@ -568,11 +742,14 @@ int tr_panel_x11_run(const tr_panel_config_t *cfg) {
         }
 
         if (p.dirty && p.configured) {
-            if (draw_and_present_x11(&xc, &p) && trace_mapped) {
-                xc.x11.XSync(xc.dpy, 0);
-                printf("[panel] mapped\n");
-                fflush(stdout);
-                trace_mapped = false;
+            if (draw_and_present_x11(&xc, &p)) {
+                fuzz_frames++;
+                if (trace_mapped) {
+                    xc.x11.XSync(xc.dpy, 0);
+                    printf("[panel] mapped\n");
+                    fflush(stdout);
+                    trace_mapped = false;
+                }
             }
         }
 
@@ -581,9 +758,10 @@ int tr_panel_x11_run(const tr_panel_config_t *cfg) {
             continue;
         }
 
-        int timeout_ms = any_clip_pending ? 20
+        int timeout_ms = (p.cfg.fuzz_steps > 0 && p.configured) ? 5
+                       : (any_clip_pending ? 20
                        : (any_active_timer || p.probe_thread_active || p.wake_thread_active ||
-                          p.update_thread_active || p.refresh_thread_active ? 80 : 500);
+                          p.update_thread_active || p.refresh_thread_active ? 80 : 500));
 
         struct pollfd pfds[3];
         nfds_t nfds = 0;
@@ -650,6 +828,7 @@ cleanup:
         close(p.inotify_fd);
         p.inotify_fd = -1;
     }
+    free(xc.ximg_buf);
     free(xc.pixels);
     if (xc.cur_hand != TR_X11_NONE) xc.x11.XFreeCursor(xc.dpy, xc.cur_hand);
     if (xc.cur_default != TR_X11_NONE) xc.x11.XFreeCursor(xc.dpy, xc.cur_default);

@@ -14,6 +14,7 @@ optdepends=(
     'libxrandr: X11 multi-monitor display enumeration'
     'libxext: X11 shared-memory capture (XShm) and DPMS wake'
     'libxfixes: X11 cursor compositing'
+    'libxres: verify X11 client PID for terminal drop targets'
     'xclip: X11 clipboard read/write (xsel also supported as fallback)'
     'libnotify: desktop notifications via notify-send'
     'waybar: Omarchy status bar module'

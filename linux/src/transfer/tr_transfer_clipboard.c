@@ -114,7 +114,8 @@ char *tr_transfer_clipboard_get_text(tr_transfer_t *t) {
     char mime[128] = {0};
     uint8_t *data = NULL;
     size_t len = 0;
-    if (tr_clipboard_read(mime, sizeof(mime), &data, &len) != 0 || !data) {
+    if (tr_clipboard_read_text(mime, sizeof(mime), &data, &len) != 0 || !data ||
+        strncmp(mime, "text/", 5) != 0) {
         free(data);
         return strdup("");
     }

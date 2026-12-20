@@ -24,7 +24,65 @@
     } \
 } while (0)
 
-static bool wait_for_mapped(int read_fd, int timeout_ms) {
+static void send_key(const tr_x11_libs_t *x11, Display *dpy, Window w,
+                     KeySym sym, unsigned int state) {
+    KeyCode kc = x11->XKeysymToKeycode(dpy, sym);
+    CHECK(kc != 0);
+    XEvent ke;
+    memset(&ke, 0, sizeof(ke));
+    ke.xkey.type = TR_X11_KEY_PRESS;
+    ke.xkey.display = dpy;
+    ke.xkey.window = w;
+    ke.xkey.keycode = kc;
+    ke.xkey.state = state;
+    ke.xkey.same_screen = 1;
+    CHECK(x11->XSendEvent(dpy, w, 0, TR_X11_KEY_PRESS_MASK, &ke) != 0);
+}
+
+static void test_argb_mask_conversion(void) {
+    /* One pixel: Cairo ARGB32 LE bytes = [B=0x11, G=0x22, R=0x33, A=0xFF] */
+    const uint8_t src[4] = { 0x11, 0x22, 0x33, 0xFF };
+    uint8_t dst[4] = {0};
+
+    /* BGRX LE 32bpp */
+    CHECK(tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 32, TR_X11_LSB_FIRST,
+                                    0x00FF0000UL, 0x0000FF00UL, 0x000000FFUL));
+    CHECK(dst[0] == 0x11 && dst[1] == 0x22 && dst[2] == 0x33);
+
+    /* RGBX LE 32bpp (swapped red/blue masks) */
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 32, TR_X11_LSB_FIRST,
+                                    0x000000FFUL, 0x0000FF00UL, 0x00FF0000UL));
+    CHECK(dst[0] == 0x33 && dst[1] == 0x22 && dst[2] == 0x11);
+
+    /* XRGB MSB_FIRST 32bpp */
+    memset(dst, 0, sizeof(dst));
+    CHECK(tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 32, TR_X11_MSB_FIRST,
+                                    0x00FF0000UL, 0x0000FF00UL, 0x000000FFUL));
+    CHECK(dst[0] == 0x00 && dst[1] == 0x33 && dst[2] == 0x22 && dst[3] == 0x11);
+
+    /* 24bpp packed LSB_FIRST */
+    memset(dst, 0xAA, sizeof(dst));
+    CHECK(tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 3, 24, TR_X11_LSB_FIRST,
+                                    0x00FF0000UL, 0x0000FF00UL, 0x000000FFUL));
+    CHECK(dst[0] == 0x11 && dst[1] == 0x22 && dst[2] == 0x33 && dst[3] == 0xAA);
+
+    /* Unsupported masks / bpp must fail closed */
+    CHECK(!tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 16, TR_X11_LSB_FIRST,
+                                     0xF800UL, 0x07E0UL, 0x001FUL));
+    CHECK(!tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 32, TR_X11_LSB_FIRST,
+                                     0x00FF0000UL, 0x00FF0000UL, 0x000000FFUL));
+    CHECK(!tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 4, 32, TR_X11_LSB_FIRST,
+                                     0x000F0000UL, 0x0000FF00UL, 0x000000FFUL));
+    /* 24bpp must reject shift=24 mask */
+    CHECK(!tr_panel_x11_convert_argb(src, 1, 1, 4, dst, 3, 24, TR_X11_LSB_FIRST,
+                                     0xFF000000UL, 0x0000FF00UL, 0x000000FFUL));
+    /* Overflow width * 4 must fail cleanly without signed overflow UB */
+    CHECK(!tr_panel_x11_convert_argb(src, 0x20000000, 1, 4, dst, 4, 32, TR_X11_LSB_FIRST,
+                                     0x00FF0000UL, 0x0000FF00UL, 0x000000FFUL));
+}
+
+static bool wait_for_output(int read_fd, const char *needle, int timeout_ms) {
     char buf[256];
     size_t used = 0;
     int elapsed = 0;
@@ -43,11 +101,15 @@ static bool wait_for_mapped(int read_fd, int timeout_ms) {
         if (n <= 0) break;
         used += (size_t)n;
         buf[used] = '\0';
-        if (strstr(buf, "[panel] mapped") != NULL) {
+        if (strstr(buf, needle) != NULL) {
             return true;
         }
     }
     return false;
+}
+
+static bool wait_for_mapped(int read_fd, int timeout_ms) {
+    return wait_for_output(read_fd, "[panel] mapped", timeout_ms);
 }
 
 static bool has_class_tailremote(const tr_x11_libs_t *x11, Display *dpy, Window w) {
@@ -324,6 +386,95 @@ static void test_xvfb_panel_lifecycle(void) {
     CHECK(wait_child_exit(p3, 5000) == 0);
     close(fd3);
 
+    /* Case 4: port_editing blocks Ctrl+Q/Shift+1 and handles NumLock KP_1 cleanly */
+    int fd4 = -1;
+    pid_t p4 = spawn_panel_child(&fd4);
+    CHECK(wait_for_mapped(fd4, 5000));
+    Window win4 = find_tailremote_window(&x11, dpy, root);
+    CHECK(win4 != TR_X11_NONE);
+    x11.XRaiseWindow(dpy, win4);
+    x11.XSync(dpy, 0);
+    usleep(80000);
+
+    XWindowAttributes a4;
+    CHECK(x11.XGetWindowAttributes(dpy, win4, &a4) != 0);
+    tr_panel_state_t st4;
+    memset(&st4, 0, sizeof(st4));
+    st4.share_tab = TR_TAB_DIRECT;
+    st4.direct_port = 7444;
+    tr_layout_t l4;
+    tr_panel_compute_layout(a4.width, a4.height, &st4, &l4);
+
+    /* Click LAN/VPN tab first, then click the ":7444" port pill near (x+190, card.y+26) */
+    int tab_x = (int)(l4.tab_direct.x + l4.tab_direct.w * 0.5);
+    int tab_y = (int)(l4.tab_direct.y + l4.tab_direct.h * 0.5);
+    send_motion(&x11, dpy, win4, tab_x, tab_y);
+    send_button(&x11, dpy, win4, TR_X11_BUTTON_PRESS, TR_X11_BUTTON1, tab_x, tab_y);
+    send_button(&x11, dpy, win4, TR_X11_BUTTON_RELEASE, TR_X11_BUTTON1, tab_x, tab_y);
+    x11.XFlush(dpy);
+    usleep(80000);
+
+    int pill_x = (int)(l4.share_card.x + 16.0 + 52.0 + 120.0);
+    int pill_y = (int)(l4.share_card.y + 26.0);
+    send_motion(&x11, dpy, win4, pill_x, pill_y);
+    send_button(&x11, dpy, win4, TR_X11_BUTTON_PRESS, TR_X11_BUTTON1, pill_x, pill_y);
+    send_button(&x11, dpy, win4, TR_X11_BUTTON_RELEASE, TR_X11_BUTTON1, pill_x, pill_y);
+    x11.XFlush(dpy);
+    usleep(80000);
+
+    size_t d_before = 0;
+    uint64_t h_before = hash_window_image(&x11, dpy, win4, a4.width, a4.height, &d_before);
+    /* Shift+1 must NOT insert '1' */
+    send_key(&x11, dpy, win4, '1', TR_X11_SHIFT_MASK);
+    /* Ctrl+Q while editing must NOT close window */
+    send_key(&x11, dpy, win4, 'q', TR_X11_CONTROL_MASK);
+    x11.XFlush(dpy);
+    usleep(100000);
+    int alive_st = 0;
+    CHECK(waitpid(p4, &alive_st, WNOHANG) == 0);
+    uint64_t h_after_ignored = hash_window_image(&x11, dpy, win4, a4.width, a4.height, NULL);
+    CHECK(h_after_ignored == h_before);
+
+    /* NumLock KP_1 must insert '1' and change rendered image */
+    send_key(&x11, dpy, win4, 0xffb1UL /* XK_KP_1 */, TR_X11_MOD2_MASK);
+    x11.XFlush(dpy);
+    usleep(100000);
+    uint64_t h_after_kp1 = hash_window_image(&x11, dpy, win4, a4.width, a4.height, NULL);
+    CHECK(h_after_kp1 != h_before);
+
+    /* First Escape cancels port_editing (still alive); second Escape exits cleanly 0 */
+    send_key(&x11, dpy, win4, 0xff1bUL, 0);
+    x11.XFlush(dpy);
+    usleep(100000);
+    CHECK(waitpid(p4, &alive_st, WNOHANG) == 0);
+    send_key(&x11, dpy, win4, 0xff1bUL, 0);
+    x11.XFlush(dpy);
+    CHECK(wait_child_exit(p4, 5000) == 0);
+    close(fd4);
+
+    /* Case 5: fuzz_steps > 0 terminates cleanly with [panel-fuzz] PASS */
+    int ffd[2];
+    CHECK(pipe(ffd) == 0);
+    pid_t pf = fork();
+    CHECK(pf >= 0);
+    if (pf == 0) {
+        close(ffd[0]);
+        dup2(ffd[1], STDOUT_FILENO);
+        close(ffd[1]);
+        setenv("TAILREMOTE_PANEL_NO_PEER_PROBE", "1", 1);
+        tr_display_backend_set_override(TR_BACKEND_X11);
+        tr_panel_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.host_port = 17999;
+        fcfg.fuzz_seed = 123;
+        fcfg.fuzz_steps = 2;
+        _exit(tr_panel_x11_run(&fcfg));
+    }
+    close(ffd[1]);
+    CHECK(wait_for_output(ffd[0], "[panel-fuzz] PASS seed=123 steps=2", 5000));
+    CHECK(wait_child_exit(pf, 5000) == 0);
+    close(ffd[0]);
+
     x11.XCloseDisplay(dpy);
     tr_x11_unload(&x11);
 }
@@ -363,6 +514,7 @@ static void test_clipboard_missing_toast_by_backend(void) {
 }
 
 int main(void) {
+    test_argb_mask_conversion();
     test_clipboard_missing_toast_by_backend();
     test_missing_display_fails_cleanly();
     test_xvfb_panel_lifecycle();

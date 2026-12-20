@@ -60,9 +60,11 @@ void tr_input_release_all(tr_input_t *in);
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
 
-/* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1.
+/* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1 (Wayland) or X11 selection.
  * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */
 int tr_clipboard_read(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out);
+/* Same as tr_clipboard_read(), but skips non-text targets such as image/png. */
+int tr_clipboard_read_text(char *mime_out, size_t mime_cap, uint8_t **data_out, size_t *len_out);
 int tr_clipboard_write(const char *mime, const uint8_t *data, size_t len);
 
 /* Dynamic drag-drop target probe (Phase 2) via hyprctl clients + /proc/<pid>/cwd. */

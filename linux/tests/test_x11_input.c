@@ -501,6 +501,26 @@ static void test_xvfb_xtest_roundtrip(void) {
     tr_input_x11_release_all(in);
     CHECK(wait_for_keymap(&libs, dpy, keys, 37, false));
 
+    /* TR_MAGNIFY_BEGIN clears stale wheel_y_accum so no spurious tick fires */
+    while (libs.XPending(dpy) > 0) {
+        XEvent discard;
+        libs.XNextEvent(dpy, &discard);
+    }
+    tr_input_x11_mouse_wheel(in, 0.0, 50.0);
+    tr_input_x11_magnify(in, TR_MAGNIFY_BEGIN, true, 0.5, 0.5, -0.6);
+    tr_input_x11_magnify(in, TR_MAGNIFY_END, false, 0.0, 0.0, 0.0);
+    sleep_ms(30);
+    libs.XSync(dpy, 0);
+    int spurious_b5 = 0;
+    while (libs.XPending(dpy) > 0) {
+        XEvent ev;
+        libs.XNextEvent(dpy, &ev);
+        if (ev.type == TR_X11_BUTTON_PRESS && ev.xbutton.button == TR_X11_BUTTON5) {
+            ++spurious_b5;
+        }
+    }
+    CHECK(spurious_b5 == 0);
+
     /* Idle inhibit toggle executes cleanly */
     tr_input_x11_set_idle_inhibit(in, true);
     tr_input_x11_set_idle_inhibit(in, false);
@@ -624,6 +644,90 @@ static void *x11_spy_accept_thread(void *arg) {
     return NULL;
 }
 
+static bool read_be16(FILE *f, uint16_t *out) {
+    int hi = fgetc(f);
+    int lo = fgetc(f);
+    if (hi == EOF || lo == EOF) return false;
+    *out = (uint16_t)(((unsigned)hi << 8) | (unsigned)lo);
+    return true;
+}
+
+static bool write_be16(FILE *f, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xFFu) };
+    return fwrite(b, 1, 2, f) == 2;
+}
+
+/* Copy the Xauthority entry for :<orig_disp> to 127.0.0.1:<proxy_disp> (mode 0600). */
+static bool copy_xauth_for_loopback_proxy(const char *orig_auth, int orig_disp, int proxy_disp,
+                                          char *out_path, size_t out_cap) {
+    if (!orig_auth || !orig_auth[0] || !out_path || out_cap < 32) return false;
+    FILE *in = fopen(orig_auth, "rb");
+    if (!in) return false;
+
+    char orig_num[16];
+    char proxy_num[16];
+    snprintf(orig_num, sizeof(orig_num), "%d", orig_disp);
+    snprintf(proxy_num, sizeof(proxy_num), "%d", proxy_disp);
+    const size_t orig_nlen = strlen(orig_num);
+    const size_t proxy_nlen = strlen(proxy_num);
+
+    bool found = false;
+    uint16_t matched_family = 0, addr_len = 0, name_len = 0, data_len = 0;
+    uint8_t addr_buf[1024];
+    uint8_t name_buf[128];
+    uint8_t data_buf[256];
+
+    while (!found) {
+        uint16_t nlen = 0;
+        if (!read_be16(in, &matched_family) || !read_be16(in, &addr_len)) break;
+        if (addr_len > sizeof(addr_buf)) break;
+        if (addr_len > 0 && fread(addr_buf, 1, addr_len, in) != addr_len) break;
+        if (!read_be16(in, &nlen) || nlen > 64) break;
+        uint8_t nbuf[64];
+        if (nlen > 0 && fread(nbuf, 1, nlen, in) != nlen) break;
+        if (!read_be16(in, &name_len) || name_len > sizeof(name_buf)) break;
+        if (name_len > 0 && fread(name_buf, 1, name_len, in) != name_len) break;
+        if (!read_be16(in, &data_len) || data_len > sizeof(data_buf)) break;
+        if (data_len > 0 && fread(data_buf, 1, data_len, in) != data_len) break;
+
+        if (nlen == orig_nlen && memcmp(nbuf, orig_num, nlen) == 0 && name_len > 0 && data_len > 0) {
+            found = true;
+        }
+    }
+    fclose(in);
+    if (!found) return false;
+
+    snprintf(out_path, out_cap, "/tmp/tr-x11-auth-XXXXXX");
+    int fd = mkstemp(out_path);
+    if (fd < 0) return false;
+    FILE *out = fdopen(fd, "wb");
+    if (!out) {
+        close(fd);
+        unlink(out_path);
+        return false;
+    }
+    const uint8_t loopback[4] = { 127, 0, 0, 1 };
+    /* Emit both the original family/addr (libxcb maps 127.0.0.1 to FamilyLocal) and FamilyInternet. */
+    bool ok = write_be16(out, matched_family) &&
+              write_be16(out, addr_len) && (addr_len == 0 || fwrite(addr_buf, 1, addr_len, out) == addr_len) &&
+              write_be16(out, (uint16_t)proxy_nlen) && fwrite(proxy_num, 1, proxy_nlen, out) == proxy_nlen &&
+              write_be16(out, name_len) && fwrite(name_buf, 1, name_len, out) == name_len &&
+              write_be16(out, data_len) && fwrite(data_buf, 1, data_len, out) == data_len;
+    if (ok && matched_family != 0u) {
+        ok = write_be16(out, 0u /* FamilyInternet */) &&
+             write_be16(out, 4u) && fwrite(loopback, 1, 4, out) == 4 &&
+             write_be16(out, (uint16_t)proxy_nlen) && fwrite(proxy_num, 1, proxy_nlen, out) == proxy_nlen &&
+             write_be16(out, name_len) && fwrite(name_buf, 1, name_len, out) == name_len &&
+             write_be16(out, data_len) && fwrite(data_buf, 1, data_len, out) == data_len;
+    }
+    if (fclose(out) != 0 || !ok) {
+        unlink(out_path);
+        out_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 static void test_no_reconnect_on_display_refresh(void) {
     const char *env_dpy = getenv("DISPLAY");
     if (!env_dpy || env_dpy[0] != ':') {
@@ -670,6 +774,20 @@ static void test_no_reconnect_on_display_refresh(void) {
 
     char saved_dpy[64];
     snprintf(saved_dpy, sizeof(saved_dpy), "%s", env_dpy);
+    const char *orig_auth = getenv("XAUTHORITY");
+    char saved_auth[512] = {0};
+    bool had_auth = (orig_auth && orig_auth[0]);
+    if (had_auth) {
+        snprintf(saved_auth, sizeof(saved_auth), "%s", orig_auth);
+    }
+    char tmp_auth[64] = {0};
+    bool created_tmp_auth = had_auth &&
+        copy_xauth_for_loopback_proxy(saved_auth, disp_num, proxy_disp,
+                                      tmp_auth, sizeof(tmp_auth));
+    if (created_tmp_auth) {
+        CHECK(setenv("XAUTHORITY", tmp_auth, 1) == 0);
+    }
+
     char proxy_dpy[32];
     snprintf(proxy_dpy, sizeof(proxy_dpy), "127.0.0.1:%d", proxy_disp);
     CHECK(setenv("DISPLAY", proxy_dpy, 1) == 0);
@@ -688,6 +806,14 @@ static void test_no_reconnect_on_display_refresh(void) {
 
     tr_input_x11_destroy(in);
     CHECK(setenv("DISPLAY", saved_dpy, 1) == 0);
+    if (created_tmp_auth) {
+        if (had_auth) {
+            CHECK(setenv("XAUTHORITY", saved_auth, 1) == 0);
+        } else {
+            CHECK(unsetenv("XAUTHORITY") == 0);
+        }
+        unlink(tmp_auth);
+    }
     atomic_store(&proxy.stop, true);
     pthread_join(thr, NULL);
     close(lfd);
